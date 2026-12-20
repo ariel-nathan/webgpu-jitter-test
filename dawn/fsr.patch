@@ -1,0 +1,340 @@
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index 673b52d58093ba3222389285c8fc4baa250a1e35..6dcb77a7221bc1a8ebfd127cd60f1971f8451da6 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -1008,6 +1008,13 @@ if (DAWN_USE_X11)
+ endif()
+
+ if (DAWN_ENABLE_D3D12)
++    if (NOT EXISTS "${DAWN_LAB_SR_LIB}" OR NOT EXISTS "${DAWN_LAB_SR_INCLUDE}/LabSr.h")
++        message(FATAL_ERROR "Set DAWN_LAB_SR_LIB and DAWN_LAB_SR_INCLUDE for LabSr")
++    endif()
++    foreach(target dawn_native dawn_native_objects)
++        target_include_directories(${target} PRIVATE "${DAWN_LAB_SR_INCLUDE}")
++        target_link_libraries(${target} PRIVATE "${DAWN_LAB_SR_LIB}")
++    endforeach()
+     if (DAWN_USE_BUILT_DXC)
+         target_compile_definitions(dawn_native PRIVATE "DAWN_USE_BUILT_DXC")
+         target_compile_definitions(dawn_native_objects PRIVATE "DAWN_USE_BUILT_DXC")
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index a67626ef94f21bc6adef3f5cb22c1b2eb1b7c5bd..e0d3fbe1e2ded664cdc2b462875d02e8128d7ded 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -180,6 +180,11 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+     EnableFeature(Feature::DawnLoadResolveTexture);
+     EnableFeature(Feature::DawnPartialLoadResolveTexture);
+
++    if (mDeviceInfo.supportsWaveOps && mDeviceInfo.highestSupportedShaderModel >= 62 &&
++        (gpu_info::IsNvidia(GetVendorId()) || gpu_info::IsAMD(GetVendorId()))) {
++        EnableFeature(Feature::ChromiumExperimentalSuperResolution);
++    }
++
+     if (AreTimestampQueriesSupported()) {
+         EnableFeature(Feature::TimestampQuery);
+         EnableFeature(Feature::ChromiumExperimentalTimestampQueryInsidePasses);
+@@ -483,6 +488,7 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+             case wgpu::FeatureName::ShaderF16:
+             case wgpu::FeatureName::Subgroups:
+             case wgpu::FeatureName::SubgroupSizeControl:
++            case wgpu::FeatureName::ChromiumExperimentalSuperResolution:
+             case wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable:
+             case wgpu::FeatureName::AtomicVec2uMinMax:
+                 return FeatureValidationResult(
+@@ -500,6 +506,12 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+
+     // Validate applied shader version.
+     switch (feature) {
++        case wgpu::FeatureName::ChromiumExperimentalSuperResolution:
++            if (GetAppliedShaderModelUnderToggles(toggles) < 62 || !mDeviceInfo.supportsWaveOps) {
++                return FeatureValidationResult(
++                    "This FidelityFX experiment requires shader model 6.2 and wave operations.");
++            }
++            break;
+         // The feature `shader-f16` requires using shader model 6.2 or higher.
+         // Note: DXC is enabled for this feature at this point in the code.
+         case wgpu::FeatureName::ShaderF16: {
+diff --git a/src/dawn/native/d3d12/QueueD3D12.cpp b/src/dawn/native/d3d12/QueueD3D12.cpp
+index 3bb0c3c467932d1b533838f2a0620f90a2954dea..49039d926012b54bd0175fa33b537c7cfa80c383 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.cpp
++++ b/src/dawn/native/d3d12/QueueD3D12.cpp
+@@ -27,6 +27,7 @@
+
+ #include "src/dawn/native/d3d12/QueueD3D12.h"
+
++#include <atomic>
+ #include <limits>
+ #include <utility>
+
+@@ -38,13 +39,64 @@
+ #include "src/dawn/native/d3d/D3DError.h"
+ #include "src/dawn/native/d3d12/CommandBufferD3D12.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "LabSr.h"
+ #include "src/dawn/native/d3d12/SharedFenceD3D12.h"
++#include "src/dawn/native/d3d12/TextureD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/dawn/platform/tracing/TraceEvent.h"
+ #include "src/utils/compiler.h"
+
+ namespace dawn::native::d3d12 {
+
++// Dawn's submission queue already retains IUnknown references by serial. Keep
++// the whole native session alive, including each recorded SDK descriptor and
++// mapped constant buffer, even if all four application textures are destroyed.
++class FidelityFxSession final : public IUnknown {
++  public:
++    explicit FidelityFxSession(LabSr* value) : mReconstruction(value) {}
++
++    uint32_t Record(ID3D12GraphicsCommandList* list,
++                    const std::array<Texture*, 4>& textures,
++                    float jitterX,
++                    float jitterY,
++                    bool reset) {
++        auto* color = textures[0]->GetD3D12Resource();
++        auto* depth = textures[1]->GetD3D12Resource();
++        auto* motion = textures[2]->GetD3D12Resource();
++        auto* output = textures[3]->GetD3D12Resource();
++        return LabSrRecord(mReconstruction, list, color, depth, motion, output,
++                           jitterX, jitterY, reset ? 1u : 0u);
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
++        if (!out) {
++            return E_POINTER;
++        }
++        *out = nullptr;
++        if (iid != __uuidof(IUnknown)) {
++            return E_NOINTERFACE;
++        }
++        *out = static_cast<IUnknown*>(this);
++        AddRef();
++        return S_OK;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override { return ++mRefs; }
++    ULONG STDMETHODCALLTYPE Release() override {
++        const ULONG count = --mRefs;
++        if (!count) {
++            delete this;
++        }
++        return count;
++    }
++
++  private:
++    ~FidelityFxSession() { LabSrDestroy(mReconstruction); }
++
++    LabSr* const mReconstruction;
++    std::atomic<ULONG> mRefs{1};
++};
++
+ // static
+ ResultOrError<Ref<Queue>> Queue::Create(Device* device, const QueueDescriptor* descriptor) {
+     Ref<Queue> queue = AcquireRef(new Queue(device, descriptor));
+@@ -85,6 +137,9 @@ void Queue::DestroyImpl(DestroyReason reason) {
+     // Immediately forget about all pending commands for the case where device is lost on its
+     // own and WaitForIdleForDestruction isn't called.
+     mPendingCommands.Release();
++    mHasPassiveCommands = false;
++    mReconstruction.serial = kBeginningOfGPUTime;
++    mReconstruction.session.Reset();
+     mCommandQueue.Reset();
+
+     // Release the shared fence here to prevent a ref-cycle with the device, but do not destroy the
+@@ -123,6 +178,120 @@ MaybeError Queue::SubmitImpl(Span<CommandBufferBase* const> commands) {
+     return SubmitPendingCommandsImpl();
+ }
+
++MaybeUnknownError Queue::ExperimentalReconstructFrameImpl(TextureBase* color,
++                                                          TextureBase* depth,
++                                                          TextureBase* motion,
++                                                          TextureBase* destination,
++                                                          float jitterX,
++                                                          float jitterY,
++                                                          bool reset) {
++    Device* device = ToBackend(GetDevice());
++    DAWN_ASSERT(device->IsLockedByCurrentThreadIfNeeded());
++    DAWN_INVALID_IF(!device->HasFeature(Feature::ChromiumExperimentalSuperResolution),
++                    "Super resolution requires the ChromiumExperimentalSuperResolution feature.");
++    DAWN_INVALID_IF(!reset && !mReconstruction.session,
++                    "The first super resolution frame requires reset=true.");
++    TRACE_EVENT(DAWN_TRACE_CATEGORY(), "FidelityFx::Reconstruct");
++
++    const std::array<Texture*, 4> textures = {ToBackend(color), ToBackend(depth), ToBackend(motion),
++                                              ToBackend(destination)};
++    bool sameHistory = mReconstruction.serial != kBeginningOfGPUTime;
++    for (uint32_t i = 0; i < textures.size(); ++i) {
++        Texture* texture = textures[i];
++        DAWN_TRY(texture->ValidateSuperResolutionResource(texture == textures.back()));
++        for (uint32_t j = 0; j < i; ++j) {
++            DAWN_INVALID_IF(texture->GetD3D12Resource() == textures[j]->GetD3D12Resource(),
++                            "Temporal textures cannot alias a D3D12 resource.");
++        }
++        sameHistory &= texture->GetSuperResolutionHistorySerial() == mReconstruction.serial;
++    }
++    DAWN_INVALID_IF(!reset && !sameHistory, "Changing super resolution textures requires reset=true.");
++
++    // Protect the SDK's descriptor and upload rings before recording a third frame.
++    DAWN_TRY(WaitForSerial(mReconstruction.inFlight[0]));
++    ComPtr<FidelityFxSession> session = mReconstruction.session;
++    if (reset) {
++        // Use a fresh upscaler even when resetting the same application textures.
++        // An unsuccessful replacement leaves the previous history installed.
++        TRACE_EVENT(DAWN_TRACE_CATEGORY(), "FidelityFx::Create");
++        LabSr* sr = nullptr;
++        const uint32_t result = LabSrCreate(device->GetD3D12Device(), &sr);
++        if (result != 0 || !sr) {
++            if ((result >> 24) == LAB_SR_ALLOCATION ||
++                (result & 0x00ffffffu) == (static_cast<uint32_t>(E_OUTOFMEMORY) & 0x00ffffffu)) {
++                return DAWN_OUT_OF_MEMORY_ERROR("FidelityFX session allocation failed.");
++            }
++            return DAWN_UNRECOVERABLE_ERROR("FidelityFX session creation failed (0x%x).", result);
++        }
++        session.Reset();
++        session.Attach(new FidelityFxSession(sr));
++    }
++
++    auto submit = [this]() -> MaybeError {
++        auto result = SubmitPendingCommandsImpl();
++        if (result.IsError()) {
++            auto error = result.AcquireError();
++            if (error->GetType() == InternalErrorType::OutOfMemory) {
++                error->SetType(InternalErrorType::Unrecoverable);
++            }
++            return std::move(error);
++        }
++        return {};
++    };
++    // Keep the component's root signature, descriptor heap and PSO changes
++    // isolated. Submit passive queue writes before the private list.
++    if (mPendingCommands.NeedsSubmit() || mHasPassiveCommands) {
++        mPendingCommands.SetNeedsSubmit();
++        DAWN_TRY(submit());
++    }
++    auto* context = GetPendingCommandContext();
++    for (Texture* texture : textures) {
++        DAWN_TRY(texture->PrepareSuperResolutionResource(context, texture == textures.back()));
++    }
++    auto* list = context->GetCommandList();
++    std::array<D3D12_RESOURCE_BARRIER, 3> inputs = {};
++    for (size_t i = 0; i < inputs.size(); ++i) {
++        inputs[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        inputs[i].Transition.pResource = textures[i]->GetD3D12Resource();
++        inputs[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        inputs[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
++        inputs[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    }
++    list->ResourceBarrier(static_cast<UINT>(inputs.size()), inputs.data());
++    const uint32_t status = session->Record(list, textures, jitterX, jitterY, reset);
++    if (status != 0) {
++        // A partial SDK recording is never submitted or reused. Dawn treats
++        // this as a device failure. Descriptor validation happened above.
++        mPendingCommands.Release();
++        return DAWN_UNRECOVERABLE_ERROR("FidelityFX dispatch failed (0x%x).", status);
++    }
++    for (auto& input : inputs) {
++        std::swap(input.Transition.StateBefore, input.Transition.StateAfter);
++    }
++    list->ResourceBarrier(static_cast<UINT>(inputs.size()), inputs.data());
++    D3D12_RESOURCE_BARRIER output = {};
++    output.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++    output.UAV.pResource = textures.back()->GetD3D12Resource();
++    list->ResourceBarrier(1, &output);
++
++    const ExecutionSerial serial = GetPendingCommandSerial();
++    for (Texture* texture : textures) {
++        device->ReferenceUntilUnused(ComPtr<ID3D12Resource>(texture->GetD3D12Resource()));
++    }
++    device->ReferenceUntilUnused(ComPtr<IUnknown>(session.Get()));
++    DAWN_TRY(submit());
++    mReconstruction.inFlight[0] = mReconstruction.inFlight[1];
++    mReconstruction.inFlight[1] = serial;
++    if (reset) {
++        mReconstruction.session = std::move(session);
++        mReconstruction.serial = serial;
++        for (uint32_t i = 0; i < textures.size(); ++i) {
++            textures[i]->SetSuperResolutionHistorySerial(serial);
++        }
++    }
++    return device->Tick();
++}
++
+ MaybeError Queue::SubmitPendingCommandsImpl() {
+     Device* device = ToBackend(GetDevice());
+     DAWN_ASSERT(device->IsLockedByCurrentThreadIfNeeded());
+@@ -209,6 +378,8 @@ MaybeError Queue::WaitForIdleForDestructionImpl() {
+ CommandRecordingContext* Queue::GetPendingCommandContext(SubmitMode submitMode) {
+     if (submitMode == SubmitMode::Normal) {
+         mPendingCommands.SetNeedsSubmit();
++    } else {
++        mHasPassiveCommands = true;
+     }
+     return &mPendingCommands;
+ }
+@@ -264,6 +435,7 @@ MaybeError Queue::OpenPendingCommands() {
+
+     mLastAllocatorUsed = freeIndex;
+     mPendingCommands.Open(mCommandAllocators[mLastAllocatorUsed].list);
++    mHasPassiveCommands = false;
+     return {};
+ }
+
+diff --git a/src/dawn/native/d3d12/QueueD3D12.h b/src/dawn/native/d3d12/QueueD3D12.h
+index 23136892c24f476106190f84671a92056482a41a..164938304b8a5dd219bfbfcda0ec2ab9946f90f4 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.h
++++ b/src/dawn/native/d3d12/QueueD3D12.h
+@@ -42,6 +42,7 @@
+ namespace dawn::native::d3d12 {
+
+ class Device;
++class FidelityFxSession;
+ class SharedFence;
+
+ class Queue final : public d3d::Queue {
+@@ -61,11 +62,24 @@ class Queue final : public d3d::Queue {
+     using d3d::Queue::Queue;
+     ~Queue() override;
+
++    struct EffectHistory {
++        ComPtr<FidelityFxSession> session;
++        ExecutionSerial serial = kBeginningOfGPUTime;
++        std::array<ExecutionSerial, 2> inFlight = {kBeginningOfGPUTime, kBeginningOfGPUTime};
++    };
++
+     MaybeError Initialize();
+
+     void DestroyImpl(DestroyReason reason) override;
+     MaybeError SubmitPendingCommandsImpl() override;
+     MaybeError SubmitImpl(Span<CommandBufferBase* const> commands) override;
++    MaybeUnknownError ExperimentalReconstructFrameImpl(TextureBase* color,
++                                                       TextureBase* depth,
++                                                       TextureBase* motion,
++                                                       TextureBase* destination,
++                                                       float jitterX,
++                                                       float jitterY,
++                                                       bool reset) override;
+     bool HasPendingCommands() const override;
+     ResultOrError<ExecutionSerial> CheckAndUpdateCompletedSerials() override;
+     void ForceEventualFlushOfCommands() override;
+@@ -84,6 +98,9 @@ class Queue final : public d3d::Queue {
+     Ref<SharedFence> mSharedFence;
+
+     CommandRecordingContext mPendingCommands;
++    // Passive staging uploads can exist on a list even when NeedsSubmit() is false.
++    bool mHasPassiveCommands = false;
++    EffectHistory mReconstruction;
+     ComPtr<ID3D12CommandQueue> mCommandQueue;
+     ComPtr<ID3D12SharingContract> mD3d12SharingContract;
+
+diff --git a/src/dawn/native/d3d12/TextureD3D12.cpp b/src/dawn/native/d3d12/TextureD3D12.cpp
+index 06bcd4310f09d96725fd48828973c92074bd6107..39665e79c0fa06bebebfd164d7eee8a34cb2afc2 100644
+--- a/src/dawn/native/d3d12/TextureD3D12.cpp
++++ b/src/dawn/native/d3d12/TextureD3D12.cpp
+@@ -1008,7 +1008,7 @@ MaybeError Texture::PrepareSuperResolutionResource(CommandRecordingContext* cont
+     }
+     TrackUsageAndTransitionNow(context,
+                                output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+-                                      : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                                      : D3D12_RESOURCE_STATE_COMMON,
+                                range);
+     return {};
+ }

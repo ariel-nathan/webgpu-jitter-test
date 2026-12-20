@@ -1,0 +1,8 @@
+/fsr/out/
+/run*/
+*.node
+*.dll
+*.lib
+*.exe
+*.obj
+*.pdb

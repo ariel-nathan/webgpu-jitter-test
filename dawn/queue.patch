@@ -1,0 +1,478 @@
+diff --git a/src/dawn/dawn.json b/src/dawn/dawn.json
+index 3379ba4b29c95764dbace4edaa47043b7d70f708..d1d9d4848e9ec532c70f69586a51d20820f9bf70 100644
+--- a/src/dawn/dawn.json
++++ b/src/dawn/dawn.json
+@@ -2601,7 +2601,8 @@
+             {"value": 66, "name": "shared buffer memory host pointer", "tags": ["dawn", "native"]},
+             {"value": 67, "name": "shared texture memory DXGI Y410", "tags": ["dawn", "native"]},
+             {"value": 68, "name": "shared texture memory DXGI Y210", "tags": ["dawn", "native"]},
+-            {"value": 69, "name": "dawn multi planar plane copy", "tags": ["dawn"]}
++            {"value": 69, "name": "dawn multi planar plane copy", "tags": ["dawn"]},
++            {"value": 70, "name": "chromium experimental super resolution", "tags": ["dawn"]}
+         ]
+     },
+     "filter mode": {
+@@ -3083,6 +3084,19 @@
+                     {"name": "write size", "type": "extent 3D", "annotation": "const*"}
+                 ]
+             },
++            {
++                "name": "experimental reconstruct frame",
++                "tags": ["dawn"],
++                "args": [
++                    {"name": "color", "type": "texture"},
++                    {"name": "depth", "type": "texture"},
++                    {"name": "motion", "type": "texture"},
++                    {"name": "destination", "type": "texture"},
++                    {"name": "jitter X", "type": "float"},
++                    {"name": "jitter Y", "type": "float"},
++                    {"name": "reset", "type": "bool"}
++                ]
++            },
+             {
+                 "name": "copy texture for browser",
+                 "extensible": "in",
+diff --git a/src/dawn/native/Features.cpp b/src/dawn/native/Features.cpp
+index 10b614d317771ebada623e180f0dbb6c54b03a0c..109417f065153cc9b6c13a84e58f30f592a21504 100644
+--- a/src/dawn/native/Features.cpp
++++ b/src/dawn/native/Features.cpp
+@@ -463,6 +463,9 @@ static constexpr auto kFeatureInfo = std::to_array<FeatureEnumAndInfo>({
+       "https://dawn.googlesource.com/dawn/+/refs/heads/main/docs/tint/extensions/"
+       "subgroup_size_control.md",
+       FeatureInfo::FeatureSafety::Safe}},
++    {Feature::ChromiumExperimentalSuperResolution,
++     {"Supports temporal reconstruction from color, depth, motion vectors and camera jitter.",
++      "https://github.com/gpuweb/gpuweb/issues/11088", FeatureInfo::FeatureSafety::Unsafe}},
+     {Feature::AtomicVec2uMinMax,
+      {"Support the \"enable atomic_vec2u_min_max;\" directive for 64-bit atomics via vec2<u32> "
+       "types",
+diff --git a/src/dawn/native/Queue.cpp b/src/dawn/native/Queue.cpp
+index 68406ed757da12bffc9ca84c927444e6170bebd2..4290a88c47f09a0c6064a45f0c43b46ee71a873f 100644
+--- a/src/dawn/native/Queue.cpp
++++ b/src/dawn/native/Queue.cpp
+@@ -30,6 +30,7 @@
+ #include <webgpu/webgpu.h>
+
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <set>
+ #include <string>
+@@ -63,6 +64,7 @@
+ #include "src/dawn/native/RenderPipeline.h"
+ #include "src/dawn/native/ResourceTable.h"
+ #include "src/dawn/native/Texture.h"
++#include "src/dawn/native/UsageValidationMode.h"
+ #include "src/dawn/platform/tracing/TraceEvent.h"
+ #include "src/utils/compiler.h"
+ #include "src/utils/numeric.h"
+@@ -127,6 +129,30 @@ class ErrorQueue : public QueueBase {
+     MaybeError WaitForIdleForDestructionImpl() override { DAWN_UNREACHABLE(); }
+ };
+
++MaybeValError ValidateReconstructionTexture(const DeviceBase* device,
++                                            const TextureBase* texture,
++                                            wgpu::TextureFormat format,
++                                            const Extent2D& size,
++                                            wgpu::TextureUsage usage) {
++    DAWN_TRY(device->ValidateObject(texture));
++    DAWN_TRY(texture->ValidateCanUseInSubmitNow());
++    DAWN_INVALID_IF(texture->GetSharedResourceMemoryContents() != nullptr,
++                    "Shared texture %s cannot be used for frame reconstruction.", texture);
++    DAWN_INVALID_IF(texture->GetDimension() != wgpu::TextureDimension::e2D ||
++                        texture->GetSampleCount() != 1 || texture->GetNumMipLevels() != 1 ||
++                        texture->GetArrayLayers() != 1,
++                    "%s must be a 2D texture with one sample, one mip level and one layer.",
++                    texture);
++    DAWN_INVALID_IF(texture->GetFormat().format != format,
++                    "%s has format %s. Expected %s.", texture, texture->GetFormat().format, format);
++    const Extent3D& actual = texture->GetBaseSize();
++    DAWN_INVALID_IF(actual.width != size.width || actual.height != size.height,
++                    "%s is %u x %u. Expected %u x %u.", texture, actual.width, actual.height,
++                    size.width, size.height);
++    // Internal Dawn usages do not grant an application permission to read or write.
++    return ValidateCanUseAs(texture, usage, UsageValidationMode::Default);
++}
++
+ }  // namespace
+
+ // TrackTaskCallback
+@@ -454,6 +480,72 @@ MaybeError QueueBase::WriteTextureUsingStagingBuffer(const TexelCopyTextureInfo&
+         });
+ }
+
++void QueueBase::APIExperimentalReconstructFrame(TextureBase* color,
++                                                TextureBase* depth,
++                                                TextureBase* motion,
++                                                TextureBase* destination,
++                                                float jitterX,
++                                                float jitterY,
++                                                bool reset) {
++    DeviceBase* device = GetDevice();
++    DAWN_ASSERT(device->IsLockedByCurrentThreadIfNeeded());
++    auto reconstruct = [&]() -> MaybeUnknownError {
++        // This experimental native operation always checks the full contract, even
++        // when validation is disabled for ordinary WebGPU commands.
++        DAWN_TRY(device->ValidateIsAlive());
++        DAWN_TRY(device->ValidateObject(this));
++        DAWN_INVALID_IF(!IsAlive(), "%s has been destroyed.", this);
++        DAWN_INVALID_IF(!device->HasFeature(Feature::ChromiumExperimentalSuperResolution),
++                        "ExperimentalReconstructFrame requires the %s feature.",
++                        wgpu::FeatureName::ChromiumExperimentalSuperResolution);
++        DAWN_INVALID_IF(!color || !depth || !motion || !destination,
++                        "Color, depth, motion and destination textures are required.");
++        DAWN_INVALID_IF(color == depth || color == motion || color == destination ||
++                            depth == motion || depth == destination || motion == destination,
++                        "Frame reconstruction requires four distinct textures.");
++        DAWN_INVALID_IF(!std::isfinite(jitterX) || !std::isfinite(jitterY) ||
++                            std::abs(jitterX) >= 0.5f || std::abs(jitterY) >= 0.5f,
++                        "Camera jitter must be finite and strictly between -0.5 and 0.5 "
++                        "on each axis, in source pixels.");
++
++        const Extent2D inputSize = {1280, 720};
++        const Extent2D outputSize = {1920, 1080};
++        constexpr auto kRead = wgpu::TextureUsage::TextureBinding;
++        constexpr auto kWrite = wgpu::TextureUsage::StorageBinding;
++        DAWN_TRY_CONTEXT(
++            ValidateReconstructionTexture(device, color, wgpu::TextureFormat::RGBA16Float,
++                                          inputSize, kRead),
++            "validating color");
++        DAWN_TRY_CONTEXT(
++            ValidateReconstructionTexture(device, depth, wgpu::TextureFormat::R32Float,
++                                          inputSize, kRead),
++            "validating depth");
++        DAWN_TRY_CONTEXT(
++            ValidateReconstructionTexture(device, motion, wgpu::TextureFormat::RG16Float,
++                                          inputSize, kRead),
++            "validating motion");
++        DAWN_TRY_CONTEXT(
++            ValidateReconstructionTexture(device, destination, wgpu::TextureFormat::RGBA16Float,
++                                          outputSize, kWrite),
++            "validating destination");
++
++        return ExperimentalReconstructFrameImpl(color, depth, motion, destination, jitterX, jitterY,
++                                                reset);
++    };
++    std::ignore = device->ConsumedError(reconstruct(), InternalErrorType::OutOfMemory,
++                                        "calling %s.ExperimentalReconstructFrame()", this);
++}
++
++MaybeUnknownError QueueBase::ExperimentalReconstructFrameImpl(TextureBase*,
++                                                              TextureBase*,
++                                                              TextureBase*,
++                                                              TextureBase*,
++                                                              float,
++                                                              float,
++                                                              bool) {
++    return DAWN_VALIDATION_ERROR("This backend does not support frame reconstruction.");
++}
++
+ void QueueBase::APICopyTextureForBrowser(const TexelCopyTextureInfo* source,
+                                          const TexelCopyTextureInfo* destination,
+                                          const Extent3D* copySize,
+diff --git a/src/dawn/native/Queue.h b/src/dawn/native/Queue.h
+index 5e625ec9be2bf025dad76f6d740e27faf330a29b..7e389f791ffcc4dc3137e7862fd5f9176dd230ca 100644
+--- a/src/dawn/native/Queue.h
++++ b/src/dawn/native/Queue.h
+@@ -82,6 +82,13 @@ class QueueBase : public ExecutionQueueBase, public WeakRefSupport<QueueBase> {
+                          Span<const std::byte> data,
+                          const TexelCopyBufferLayout* dataLayout,
+                          const Extent3D* writeSize);
++    void APIExperimentalReconstructFrame(TextureBase* color,
++                                         TextureBase* depth,
++                                         TextureBase* motion,
++                                         TextureBase* destination,
++                                         float jitterX,
++                                         float jitterY,
++                                         bool reset);
+     void APICopyTextureForBrowser(const TexelCopyTextureInfo* source,
+                                   const TexelCopyTextureInfo* destination,
+                                   const Extent3D* copySize,
+@@ -120,6 +127,16 @@ class QueueBase : public ExecutionQueueBase, public WeakRefSupport<QueueBase> {
+     virtual MaybeError WriteBufferImpl(BufferBase* buffer,
+                                        uint64_t bufferOffset,
+                                        Span<const std::byte> data);
++    // Called under the device guard. Validate native resource identities and history
++    // before encoding. Initialize every resource before any native read, and never
++    // expose an uninitialized destination if reconstruction fails.
++    virtual MaybeUnknownError ExperimentalReconstructFrameImpl(TextureBase* color,
++                                                               TextureBase* depth,
++                                                               TextureBase* motion,
++                                                               TextureBase* destination,
++                                                               float jitterX,
++                                                               float jitterY,
++                                                               bool reset);
+     // Direct CPU-to-texture upload path used only by backends where
+     // SupportsPersistentlyMappedStagingBuffer() is false (D3D11, OpenGL, WGPU), when caller
+     // strides and dimensions do not require splitting/staging.
+diff --git a/src/dawn/native/d3d12/TextureD3D12.cpp b/src/dawn/native/d3d12/TextureD3D12.cpp
+index 7aa01b8ffc81fca26acc60acc960446e43eea11e..06bcd4310f09d96725fd48828973c92074bd6107 100644
+--- a/src/dawn/native/d3d12/TextureD3D12.cpp
++++ b/src/dawn/native/d3d12/TextureD3D12.cpp
+@@ -356,6 +356,7 @@ Texture::~Texture() = default;
+
+ void Texture::DestroyImpl(DestroyReason reason) {
+     TextureBase::DestroyImpl(reason);
++    mSuperResolutionHistorySerial = kBeginningOfGPUTime;
+     ToBackend(GetDevice())->DeallocateMemory(mResourceAllocation);
+     // Set mIsExternalSwapChainTexture to false to prevent ever calling
+     // ID3D12SharingContract::Present again.
+@@ -970,6 +971,48 @@ void Texture::SetLabelImpl() {
+     SetLabelHelper("Dawn_InternalTexture");
+ }
+
++MaybeValError Texture::ValidateSuperResolutionResource(bool output) const {
++    // The native meta-command addresses entire resources. Imported textures, swapchain
++    // images and padded allocations cannot be substituted for the exact requested view.
++    const auto method = mResourceAllocation.GetInfo().mMethod;
++    DAWN_INVALID_IF(
++        (method != AllocationMethod::kDirect && method != AllocationMethod::kSubAllocated) ||
++            !GetD3D12Resource(),
++        "Super resolution requires a live, internally allocated D3D12 texture.");
++
++    const auto desc = GetD3D12Resource()->GetDesc();
++    const auto& size = GetBaseSize();
++    DAWN_INVALID_IF(desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
++                        desc.Width != size.width || desc.Height != size.height ||
++                        desc.DepthOrArraySize != 1 || desc.MipLevels != 1 ||
++                        desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
++                        desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN,
++                    "Super resolution requires an unpadded, single-sample D3D12 texture.");
++    DAWN_INVALID_IF(
++        desc.Format != GetD3D12Format() &&
++            desc.Format != d3d::DXGITypelessTextureFormat(GetDevice(), GetFormat().format),
++        "Unsupported D3D12 resource format for super resolution.");
++    DAWN_INVALID_IF(output && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
++                    "The super resolution destination must support unordered access.");
++    DAWN_INVALID_IF(!output && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),
++                    "Super resolution inputs must support shader resource views.");
++    return {};
++}
++
++MaybeError Texture::PrepareSuperResolutionResource(CommandRecordingContext* context, bool output) {
++    const auto range = GetAllSubresources();
++    // Do not pass undefined contents to native code, even with lazy clears disabled.
++    // ClearTexture marks the subresource initialized only after recording a full clear.
++    if (!IsSubresourceContentInitialized(range)) {
++        DAWN_TRY(ClearTexture(context, range, TextureBase::ClearValue::Zero));
++    }
++    TrackUsageAndTransitionNow(context,
++                               output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
++                                      : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                               range);
++    return {};
++}
++
+ MaybeError Texture::EnsureSubresourceContentInitialized(CommandRecordingContext* commandContext,
+                                                         const SubresourceRange& range) {
+     if (!ToBackend(GetDevice())->IsToggleEnabled(Toggle::LazyClearResourceOnFirstUse)) {
+diff --git a/src/dawn/native/d3d12/TextureD3D12.h b/src/dawn/native/d3d12/TextureD3D12.h
+index 724a52dcc47343f1b185972cfc9fdbc205132bac..42a01a65259e1cd12f1ec2802d5b3d4c1bb7d0a8 100644
+--- a/src/dawn/native/d3d12/TextureD3D12.h
++++ b/src/dawn/native/d3d12/TextureD3D12.h
+@@ -89,6 +89,18 @@ class Texture final : public TextureBase {
+     MaybeError EnsureSubresourceContentInitialized(CommandRecordingContext* commandContext,
+                                                    const SubresourceRange& range);
+
++    MaybeValError ValidateSuperResolutionResource(bool output) const;
++    MaybeError PrepareSuperResolutionResource(CommandRecordingContext* context, bool output);
++
++    // Each reset tags the participating textures with the serial of the first frame.
++    // A recycled allocation or object address does not inherit the previous history.
++    ExecutionSerial GetSuperResolutionHistorySerial() const {
++        return mSuperResolutionHistorySerial;
++    }
++    void SetSuperResolutionHistorySerial(ExecutionSerial serial) {
++        mSuperResolutionHistorySerial = serial;
++    }
++
+     MaybeError SynchronizeTextureBeforeUse(CommandRecordingContext* commandContext);
+
+     void NotifySwapChainPresent();
+@@ -174,6 +186,7 @@ class Texture final : public TextureBase {
+     Extent3D mAllocatedSize;
+
+     SubresourceStorage<StateAndDecay> mSubresourceStateAndDecay;
++    ExecutionSerial mSuperResolutionHistorySerial = kBeginningOfGPUTime;
+ };
+
+ class TextureView final : public TextureViewBase {
+diff --git a/src/dawn/node/binding/Converter.cpp b/src/dawn/node/binding/Converter.cpp
+index db84b4f4422f3e40c2ff36f181806e3fe14bdc7f..aea7e025a2bde15ea12923bbc8c8bbad893c7358 100644
+--- a/src/dawn/node/binding/Converter.cpp
++++ b/src/dawn/node/binding/Converter.cpp
+@@ -1719,6 +1719,9 @@ bool Converter::Convert(wgpu::FeatureName& out, interop::GPUFeatureName in) {
+         case interop::GPUFeatureName::kPrimitiveIndex:
+             out = wgpu::FeatureName::PrimitiveIndex;
+             return true;
++        case interop::GPUFeatureName::kChromiumExperimentalSuperResolution:
++            out = wgpu::FeatureName::ChromiumExperimentalSuperResolution;
++            return true;
+         case interop::GPUFeatureName::kChromiumExperimentalSamplingResourceTable:
+             out = wgpu::FeatureName::ChromiumExperimentalSamplingResourceTable;
+             return true;
+@@ -1767,6 +1770,7 @@ bool Converter::Convert(interop::GPUFeatureName& out, wgpu::FeatureName in) {
+         CASE(TextureFormatsTier2, kTextureFormatsTier2);
+         CASE(TextureComponentSwizzle, kTextureComponentSwizzle);
+         CASE(PrimitiveIndex, kPrimitiveIndex);
++        CASE(ChromiumExperimentalSuperResolution, kChromiumExperimentalSuperResolution);
+         CASE(ChromiumExperimentalSamplingResourceTable, kChromiumExperimentalSamplingResourceTable);
+         CASE(AtomicVec2uMinMax, kAtomicVec2UMinMax);
+         CASE(TextureCompressionUnaligned, kTextureCompressionUnaligned);
+diff --git a/src/dawn/node/binding/GPUDevice.cpp b/src/dawn/node/binding/GPUDevice.cpp
+index 2012c901bd94e5ee5a3b8e3ed663c1b56fce98ad..c3c9a1c279a8bd8b38fd6d8dc478b9da2d47bd50 100644
+--- a/src/dawn/node/binding/GPUDevice.cpp
++++ b/src/dawn/node/binding/GPUDevice.cpp
+@@ -299,7 +299,9 @@ interop::Interface<interop::GPUAdapterInfo> GPUDevice::getAdapterInfo(Napi::Env
+ }
+
+ interop::Interface<interop::GPUQueue> GPUDevice::getQueue(Napi::Env env) {
+-    return interop::GPUQueue::Create<GPUQueue>(env, device_.GetQueue(), async_);
++    return interop::GPUQueue::Create<GPUQueue>(
++        env, device_.GetQueue(), async_,
++        device_.HasFeature(wgpu::FeatureName::ChromiumExperimentalSuperResolution));
+ }
+
+ void GPUDevice::destroy(Napi::Env env) {
+diff --git a/src/dawn/node/binding/GPUQueue.cpp b/src/dawn/node/binding/GPUQueue.cpp
+index 760628cf3f0890537fc9721d2b374bf4d28a48b5..a4061efa3cc217a774130ca917ac32641fb62def 100644
+--- a/src/dawn/node/binding/GPUQueue.cpp
++++ b/src/dawn/node/binding/GPUQueue.cpp
+@@ -27,6 +27,7 @@
+
+ #include "src/dawn/node/binding/GPUQueue.h"
+
++#include <cmath>
+ #include <limits>
+ #include <memory>
+ #include <utility>
+@@ -34,6 +35,7 @@
+ #include "src/dawn/node/binding/Converter.h"
+ #include "src/dawn/node/binding/GPUBuffer.h"
+ #include "src/dawn/node/binding/GPUCommandBuffer.h"
++#include "src/dawn/node/binding/GPUTexture.h"
+ #include "src/dawn/node/utils/Debug.h"
+
+ namespace wgpu::binding {
+@@ -41,8 +43,13 @@ namespace wgpu::binding {
+ ////////////////////////////////////////////////////////////////////////////////
+ // wgpu::bindings::GPUQueue
+ ////////////////////////////////////////////////////////////////////////////////
+-GPUQueue::GPUQueue(wgpu::Queue queue, std::shared_ptr<AsyncRunner> async)
+-    : queue_(std::move(queue)), async_(std::move(async)), label_("") {}
++GPUQueue::GPUQueue(wgpu::Queue queue,
++                   std::shared_ptr<AsyncRunner> async,
++                   bool superResolutionEnabled)
++    : queue_(std::move(queue)),
++      async_(std::move(async)),
++      superResolutionEnabled_(superResolutionEnabled),
++      label_("") {}
+
+ void GPUQueue::submit(Napi::Env env,
+                       std::vector<interop::Interface<interop::GPUCommandBuffer>> commandBuffers) {
+@@ -74,6 +81,35 @@ interop::Promise<void> GPUQueue::onSubmittedWorkDone(Napi::Env env) {
+     return promise;
+ }
+
++void GPUQueue::experimentalReconstructFrame(Napi::Env env,
++                                           interop::Interface<interop::GPUTexture> color,
++                                           interop::Interface<interop::GPUTexture> depth,
++                                           interop::Interface<interop::GPUTexture> motion,
++                                           interop::Interface<interop::GPUTexture> destination,
++                                           float jitterX,
++                                           float jitterY,
++                                           bool reset) {
++    if (!superResolutionEnabled_) {
++        Napi::TypeError::New(
++            env, "experimentalReconstructFrame requires chromium-experimental-super-resolution.")
++            .ThrowAsJavaScriptException();
++        return;
++    }
++    if (!std::isfinite(jitterX) || !std::isfinite(jitterY)) {
++        Napi::TypeError::New(env, "jitterX and jitterY must be finite.")
++            .ThrowAsJavaScriptException();
++        return;
++    }
++    Converter conv(env);
++    wgpu::Texture colorTexture, depthTexture, motionTexture, destinationTexture;
++    if (!conv(colorTexture, color) || !conv(depthTexture, depth) ||
++        !conv(motionTexture, motion) || !conv(destinationTexture, destination)) {
++        return;
++    }
++    queue_.ExperimentalReconstructFrame(colorTexture, depthTexture, motionTexture,
++                                        destinationTexture, jitterX, jitterY, reset);
++}
++
+ void GPUQueue::writeBuffer(Napi::Env env,
+                            interop::Interface<interop::GPUBuffer> buffer,
+                            interop::GPUSize64 bufferOffset,
+diff --git a/src/dawn/node/binding/GPUQueue.h b/src/dawn/node/binding/GPUQueue.h
+index 162bb0b7f8dfcd8346b6ef667661d66b2e65cdda..0e0d17da5426b9d29429935fbbccc5dda5bc000c 100644
+--- a/src/dawn/node/binding/GPUQueue.h
++++ b/src/dawn/node/binding/GPUQueue.h
+@@ -44,12 +44,20 @@ namespace wgpu::binding {
+ // GPUQueue is an implementation of interop::GPUQueue that wraps a wgpu::Queue.
+ class GPUQueue final : public interop::GPUQueue {
+   public:
+-    GPUQueue(wgpu::Queue queue, std::shared_ptr<AsyncRunner> async);
++    GPUQueue(wgpu::Queue queue, std::shared_ptr<AsyncRunner> async, bool superResolutionEnabled);
+
+     // interop::GPUQueue interface compliance
+     void submit(Napi::Env,
+                 std::vector<interop::Interface<interop::GPUCommandBuffer>> commandBuffers) override;
+     interop::Promise<void> onSubmittedWorkDone(Napi::Env) override;
++    void experimentalReconstructFrame(Napi::Env,
++                                      interop::Interface<interop::GPUTexture> color,
++                                      interop::Interface<interop::GPUTexture> depth,
++                                      interop::Interface<interop::GPUTexture> motion,
++                                      interop::Interface<interop::GPUTexture> destination,
++                                      float jitterX,
++                                      float jitterY,
++                                      bool reset) override;
+     void writeBuffer(Napi::Env,
+                      interop::Interface<interop::GPUBuffer> buffer,
+                      interop::GPUSize64 bufferOffset,
+@@ -71,6 +79,7 @@ class GPUQueue final : public interop::GPUQueue {
+   private:
+     wgpu::Queue queue_;
+     std::shared_ptr<AsyncRunner> async_;
++    const bool superResolutionEnabled_;
+     std::string label_;
+ };
+
+diff --git a/src/dawn/node/interop/DawnExtensions.idl b/src/dawn/node/interop/DawnExtensions.idl
+index dbd7cca134156ad154b8280f7bcf3dbe6ecc2d8d..63ca23563f3bfec890566dd15d34275d9cd1089b 100644
+--- a/src/dawn/node/interop/DawnExtensions.idl
++++ b/src/dawn/node/interop/DawnExtensions.idl
+@@ -160,3 +160,20 @@ dictionary GPURenderPassDescriptor {
+ dictionary GPURenderBundleEncoderDescriptor {
+     bool usesResourceTable = false;
+ };
++
++// ============================================================================
++// Experimental temporal super resolution.
++// ============================================================================
++enum GPUFeatureName {
++    "chromium-experimental-super-resolution",
++};
++
++interface GPUQueue {
++    undefined experimentalReconstructFrame(GPUTexture color,
++                                           GPUTexture depth,
++                                           GPUTexture motion,
++                                           GPUTexture destination,
++                                           float jitterX,
++                                           float jitterY,
++                                           boolean reset);
++};
+diff --git a/src/dawn/wire/SupportedFeatures.cpp b/src/dawn/wire/SupportedFeatures.cpp
+index 402a314196d0f737e0abaf5af47b97e0191c9d4f..8095219565ca63e52cce9858147fb7308bbda2f6 100644
+--- a/src/dawn/wire/SupportedFeatures.cpp
++++ b/src/dawn/wire/SupportedFeatures.cpp
+@@ -137,5 +137,6 @@ bool IsFeatureSupported(WGPUFeatureName feature) {
+         case WGPUFeatureName_Unorm16Filterable:
+         case WGPUFeatureName_TextureCompressionUnaligned:
+         case WGPUFeatureName_DawnAllowUndefinedLoadStoreOp:
++        case WGPUFeatureName_ChromiumExperimentalSuperResolution:
+             return true;
+     }

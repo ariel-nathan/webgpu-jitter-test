@@ -1,0 +1,109 @@
+diff --git a/sdk/src/backends/dx12/ffx_dx12.cpp b/sdk/src/backends/dx12/ffx_dx12.cpp
+index 786f979bfc0e9febd868726c5519924f385f3b89..17ab56994f170903336d7d6670bcf54c94cbb6ba 100644
+--- a/sdk/src/backends/dx12/ffx_dx12.cpp
++++ b/sdk/src/backends/dx12/ffx_dx12.cpp
+@@ -398,8 +398,14 @@ FfxConstantAllocation BackendContext_DX12::FallbackConstantAllocator(void* data,
+         constantBufferResource->SetName(L"FFX_DX12_DynamicRingBuffer");
+
+         // map it
+-        TIF(constantBufferResource->Map(0, nullptr,
+-            (void**)&constantBufferMem));
++        const HRESULT mapResult = constantBufferResource->Map(0, nullptr, (void**)&constantBufferMem);
++        if (FAILED(mapResult))
++        {
++            constantBufferResource->Release();
++            constantBufferResource = nullptr;
++            constantBufferMem = nullptr;
++            TIF(mapResult);
++        }
+         constantBufferOffset = 0;
+     }
+
+@@ -1029,23 +1035,40 @@ FfxErrorCode CreateBackendContextDX12(FfxInterface* backendInterface, FfxEffect
+         descHeap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+         descHeap.NodeMask = 0;
+
+-        result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&backendContext->descHeapSrvCpu));
+-        result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&backendContext->descHeapUavCpu));
++        // Allocate all heaps before publishing any of them to the context.
++        ID3D12DescriptorHeap* heaps[5] = {};
++        result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&heaps[0]));
++        if (SUCCEEDED(result))
++            result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&heaps[1]));
+
+-        // GPU
+         descHeap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+-        result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&backendContext->descHeapUavGpu));
++        if (SUCCEEDED(result))
++            result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&heaps[2]));
+
+-        // descriptor ring buffer
+         descHeap.NumDescriptors            = FFX_RING_BUFFER_DESCRIPTOR_COUNT * backendContext->maxEffectContexts + FFX_MAX_STATIC_DESCRIPTOR_COUNT;
+         backendContext->descRingBufferSize = descHeap.NumDescriptors;
+         backendContext->descRingBufferBase = 0;
+-        result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&backendContext->descRingBuffer));
++        if (SUCCEEDED(result))
++            result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&heaps[3]));
+
+-        // RTV descriptor heap to raster jobs
+         descHeap.NumDescriptors = 8;
+         descHeap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+         descHeap.NodeMask = 0;
+         descHeap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+-        dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&backendContext->descHeapRtvCpu));
++        if (SUCCEEDED(result))
++            result = dx12Device->CreateDescriptorHeap(&descHeap, IID_PPV_ARGS(&heaps[4]));
++        if (FAILED(result))
++        {
++            for (ID3D12DescriptorHeap* heap : heaps)
++                if (heap) heap->Release();
++            dx12Device->Release();
++            backendContext->device = nullptr;
++            backendContext->constantBufferMutex.~mutex();
++            return FFX_ERROR_BACKEND_API_ERROR;
++        }
++        backendContext->descHeapSrvCpu = heaps[0];
++        backendContext->descHeapUavCpu = heaps[1];
++        backendContext->descHeapUavGpu = heaps[2];
++        backendContext->descRingBuffer = heaps[3];
++        backendContext->descHeapRtvCpu = heaps[4];
+
+@@ -1409,7 +1432,12 @@ FfxErrorCode CreateResourceDX12(
+
+         D3D12_RANGE dx12EmptyRange = {};
+         void* uploadBufferData = nullptr;
+-        TIF(dx12Resource->Map(0, &dx12EmptyRange, &uploadBufferData));
++        const HRESULT mapResult = dx12Resource->Map(0, &dx12EmptyRange, &uploadBufferData);
++        if (FAILED(mapResult))
++        {
++            dx12Resource->Release();
++            TIF(mapResult);
++        }
+
+         const uint8_t* src = static_cast<uint8_t*>(initData.buffer);
+         uint8_t* dst = static_cast<uint8_t*>(uploadBufferData);
+@@ -3410,10 +3438,20 @@ static FfxErrorCode executeGpuJobClearFloat(BackendContext_DX12* backendContext,
+     D3D12_CPU_DESCRIPTOR_HANDLE dx12CpuHandle = backendContext->descHeapUavCpu->GetCPUDescriptorHandleForHeapStart();
+     dx12CpuHandle.ptr += uavIndex * dx12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+-    D3D12_GPU_DESCRIPTOR_HANDLE dx12GpuHandle = backendContext->descHeapUavGpu->GetGPUDescriptorHandleForHeapStart();
+-    dx12GpuHandle.ptr += uavIndex * dx12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-
+-    dx12CommandList->SetDescriptorHeaps(1, &backendContext->descHeapUavGpu);
++    // A later registration in the same frame can recycle the staging UAV
++    // before the GPU executes this clear. Copy into the same per-dispatch
++    // ring used for shader-visible compute tables.
++    const uint32_t limit = FFX_RING_BUFFER_DESCRIPTOR_COUNT * backendContext->maxEffectContexts;
++    if (backendContext->descRingBufferBase >= limit)
++        backendContext->descRingBufferBase = 0;
++    const UINT stride = dx12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    const uint32_t offset = backendContext->descRingBufferBase++ * stride;
++    D3D12_CPU_DESCRIPTOR_HANDLE dst = backendContext->descRingBuffer->GetCPUDescriptorHandleForHeapStart();
++    dst.ptr += offset;
++    dx12Device->CopyDescriptorsSimple(1, dst, dx12CpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_GPU_DESCRIPTOR_HANDLE dx12GpuHandle = backendContext->descRingBuffer->GetGPUDescriptorHandleForHeapStart();
++    dx12GpuHandle.ptr += offset;
++    dx12CommandList->SetDescriptorHeaps(1, &backendContext->descRingBuffer);
+
+     addBarrier(backendContext, &job->clearJobDescriptor.target, FFX_RESOURCE_STATE_UNORDERED_ACCESS);
+     flushBarriers(backendContext, dx12CommandList);

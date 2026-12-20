@@ -1,0 +1,1042 @@
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index 673b52d58093ba3222389285c8fc4baa250a1e35..7a088eaf01b11ed8ccbe2d0a1f8a275cf22b26d2 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -454,6 +454,7 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/d3d12_platform.h"
+         "d3d12/D3D12Info.h"
+         "d3d12/DeviceD3D12.h"
++        "d3d12/ExperimentalSuperResolution.h"
+         "d3d12/Forward.h"
+         "d3d12/GPUDescriptorHeapAllocationD3D12.h"
+         "d3d12/HeapAllocatorD3D12.h"
+@@ -498,6 +499,7 @@ if (DAWN_ENABLE_D3D12)
+         "d3d12/CPUDescriptorHeapAllocationD3D12.cpp"
+         "d3d12/D3D12Info.cpp"
+         "d3d12/DeviceD3D12.cpp"
++        "d3d12/ExperimentalSuperResolution.cpp"
+         "d3d12/GPUDescriptorHeapAllocationD3D12.cpp"
+         "d3d12/HeapAllocatorD3D12.cpp"
+         "d3d12/HeapD3D12.cpp"
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index 0f4f24b0a4528823d3867587118f2fdc06b73443..f5968b26df7cdd11bb7c277e63be630410590094 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -886,6 +886,7 @@ void Device::SetLabelImpl() {
+
+ ResultOrError<bool> Device::ReduceMemoryUsageImpl() {
+     QueueBase* queue = GetQueue();
++    ToBackend(queue)->DiscardSuperResolutionStandby();
+
+     // Tick the allocator first so allocations whose GPU work already completed return their
+     // heaps to the pool and can be freed during this ReduceMemoryUsage() call.
+diff --git a/src/dawn/native/d3d12/ExperimentalSuperResolution.cpp b/src/dawn/native/d3d12/ExperimentalSuperResolution.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..756d53cc09323546497c191961b935177e485f14
+--- /dev/null
++++ b/src/dawn/native/d3d12/ExperimentalSuperResolution.cpp
+@@ -0,0 +1,600 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "src/dawn/native/d3d12/ExperimentalSuperResolution.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <bitset>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <cwchar>
++#include <initializer_list>
++#include <memory>
++#include <type_traits>
++#include <utility>
++
++#include "src/dawn/native/d3d/D3DError.h"
++#include "src/dawn/native/d3d12/DeviceD3D12.h"
++
++namespace dawn::native::d3d12 {
++namespace {
++
++// The DirectSR metacommand ABI is published separately from the DirectSR
++// runtime. Only the small, fixed-width query subset used here is required.
++// https://microsoft.github.io/DirectX-Specs/DirectSR/DirectSR.html#directsr-meta-commands
++constexpr GUID kCommand = {0x936f7f01,
++                           0x203f,
++                           0x44d3,
++                           {0x9e, 0x18, 0x41, 0x98, 0xd2, 0x43, 0xb4, 0xea}};
++constexpr UINT kWidth = 1280;
++constexpr UINT kHeight = 720;
++constexpr UINT kTargetWidth = 1920;
++constexpr UINT kTargetHeight = 1080;
++constexpr DXGI_FORMAT kColor = DXGI_FORMAT_R16G16B16A16_FLOAT;
++constexpr DXGI_FORMAT kDepth = DXGI_FORMAT_R32_FLOAT;
++constexpr DXGI_FORMAT kMotion = DXGI_FORMAT_R16G16_FLOAT;
++constexpr UINT kNativeVariant = 0x04;
++constexpr UINT kHighQuality = 1;
++constexpr UINT kForceLdr = 0x80;
++constexpr UINT kResetHistory = 1;
++constexpr UINT kMaxInternal = 8;
++constexpr UINT kInternalUAV = 256;
++constexpr UINT kInternalSRV = 512;
++constexpr UINT kDescriptorCount = kInternalSRV + kMaxInternal;
++
++struct Size {
++    UINT width;
++    UINT height;
++};
++struct Variant {
++    GUID id;
++    std::array<char, 128> name;
++    UINT flags;
++    std::array<UINT, 7> rankings;
++    DXGI_FORMAT target;
++};
++struct Settings {
++    Size optimal;
++    Size minimum;
++    Size maximum;
++    DXGI_FORMAT color;
++    DXGI_FORMAT depth;
++};
++struct InternalTexture {
++    D3D12_HEAP_PROPERTIES heap;
++    D3D12_HEAP_FLAGS flags;
++    D3D12_RESOURCE_DESC1 desc;
++    D3D12_BARRIER_LAYOUT layout;
++    D3D12_SHADER_RESOURCE_VIEW_DESC srv;
++    D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
++};
++struct BufferSizes {
++    UINT64 upload;
++    UINT64 gpu;
++};
++enum class Question : UINT {
++    Count = 0,
++    VariantInfo = 1,
++    SourceSettings = 2,
++    InternalCount = 4,
++    InternalInfo = 5,
++    Buffers = 6,
++};
++
++struct alignas(8) Query {
++    Question type;
++    UINT reserved;
++    // The 256-word input union begins at byte 8, including on queries
++    // whose first member is only 32 bits. Unused words must be zero.
++    std::array<UINT, 256> data;
++};
++static_assert(sizeof(Query) == 1032 && sizeof(Variant) == 180 && sizeof(Settings) == 32);
++
++template <typename T>
++bool Ask(ID3D12Device* device, Question type, T* result, UINT index = 0, UINT64 id = 0) {
++    Query query{};
++    query.type = type;
++    if (type == Question::VariantInfo) {
++        query.data[0] = index;
++    } else if (type == Question::SourceSettings) {
++        query.data = {index, kTargetWidth, kTargetHeight, kColor, kHighQuality, kForceLdr};
++    } else if (type != Question::Count) {
++        query.data = {static_cast<UINT>(id), static_cast<UINT>(id >> 32), index};
++    }
++    alignas(8) std::array<uint8_t, 1024> bytes{};
++    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= sizeof(bytes));
++    D3D12_FEATURE_DATA_QUERY_META_COMMAND request{
++        kCommand, 0, &query, sizeof(query), bytes.data(), sizeof(bytes)};
++    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_QUERY_META_COMMAND, &request,
++                                           sizeof(request)))) {
++        return false;
++    }
++    std::memcpy(result, bytes.data(), sizeof(T));
++    return true;
++}
++
++using FieldType = D3D12_META_COMMAND_PARAMETER_TYPE;
++constexpr auto kCPU = D3D12_META_COMMAND_PARAMETER_TYPE_CPU_DESCRIPTOR_HANDLE_HEAP_TYPE_CBV_SRV_UAV;
++constexpr auto kGPU = D3D12_META_COMMAND_PARAMETER_TYPE_GPU_DESCRIPTOR_HANDLE_HEAP_TYPE_CBV_SRV_UAV;
++constexpr auto kVA = D3D12_META_COMMAND_PARAMETER_TYPE_GPU_VIRTUAL_ADDRESS;
++constexpr auto kU64 = D3D12_META_COMMAND_PARAMETER_TYPE_UINT64;
++constexpr auto kFloat = D3D12_META_COMMAND_PARAMETER_TYPE_FLOAT;
++constexpr auto kInput = D3D12_META_COMMAND_PARAMETER_FLAG_INPUT;
++constexpr auto kInOut = static_cast<D3D12_META_COMMAND_PARAMETER_FLAGS>(
++    static_cast<UINT>(kInput) | static_cast<UINT>(D3D12_META_COMMAND_PARAMETER_FLAG_OUTPUT));
++constexpr auto kUAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++constexpr auto kSRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++
++struct Argument {
++    const wchar_t* name;
++    FieldType type;
++    UINT64 bits;
++    UINT* slot = nullptr;
++    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
++};
++
++Argument Float(const wchar_t* name, float value, UINT* slot = nullptr) {
++    return {name, kFloat, std::bit_cast<UINT>(value), slot};
++}
++
++// The schema can place UINT64 values at offset 4. Encode by public field name,
++// reported type, state and offset, never by a compiler's struct packing.
++// Only the three scalar frame arguments change after the initial encoding.
++struct Parameters {
++    alignas(8) std::array<UINT, 128> words{};
++    UINT size = 0;
++
++    bool Encode(ID3D12Device5* device,
++                D3D12_META_COMMAND_PARAMETER_STAGE stage,
++                std::initializer_list<Argument> arguments) {
++        std::array<D3D12_META_COMMAND_PARAMETER_DESC, 64> fields{};
++        UINT count = 0;
++        if (FAILED(
++                device->EnumerateMetaCommandParameters(kCommand, stage, &size, &count, nullptr)) ||
++            count != arguments.size() || count > fields.size() || !size || size > sizeof(words)) {
++            return false;
++        }
++        const UINT expectedSize = size;
++        if (FAILED(device->EnumerateMetaCommandParameters(kCommand, stage, &size, &count,
++                                                          fields.data())) ||
++            count != arguments.size() || size != expectedSize) {
++            return false;
++        }
++        std::bitset<128> occupied;
++        for (const auto& arg : arguments) {
++            const auto last = fields.begin() + count;
++            auto field = std::find_if(fields.begin(), last, [&](const auto& f) {
++                return f.Name && std::wcscmp(f.Name, arg.name) == 0;
++            });
++            const auto flags = arg.state == kUAV || arg.type == kVA ? kInOut : kInput;
++            const UINT bytes = arg.type == kFloat ? 4 : 8;
++            if (field == last || field->Type != arg.type || field->Flags != flags ||
++                field->RequiredResourceState != arg.state || field->StructureOffset % 4 ||
++                bytes > size || field->StructureOffset > size - bytes) {
++                return false;
++            }
++            const UINT start = field->StructureOffset / 4;
++            for (UINT i = 0; i < bytes / 4; ++i) {
++                if (occupied[start + i]) {
++                    return false;
++                }
++                occupied[start + i] = true;
++                words[start + i] = static_cast<UINT>(arg.bits >> (32 * i));
++            }
++            if (arg.slot) {
++                *arg.slot = start;
++            }
++        }
++        return true;
++    }
++};
++
++struct Handles {
++    D3D12_CPU_DESCRIPTOR_HANDLE visible = {};
++    D3D12_CPU_DESCRIPTOR_HANDLE shadow = {};
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
++    UINT stride = 0;
++
++    D3D12_CPU_DESCRIPTOR_HANDLE CPU(UINT index, bool duplicate = false) const {
++        return {(duplicate ? shadow.ptr : visible.ptr) + SIZE_T(index) * stride};
++    }
++    D3D12_GPU_DESCRIPTOR_HANDLE GPU(UINT index) const { return {gpu.ptr + UINT64(index) * stride}; }
++};
++
++struct Program {
++    Parameters create;
++    Parameters init;
++    Parameters execute;
++    UINT flags = 0;
++    UINT x = 0;
++    UINT y = 0;
++
++    bool Encode(ID3D12Device5* device, UINT variant, UINT64 id, const Handles& h) {
++        Argument internalCPU{L"InternalBaseCPUDescriptorUAV", kCPU, h.CPU(kInternalUAV, true).ptr,
++                             nullptr, kUAV};
++        Argument internalUAV{L"InternalBaseGPUDescriptorUAV", kGPU, h.GPU(kInternalUAV).ptr,
++                             nullptr, kUAV};
++        Argument internalSRV{L"InternalBaseGPUDescriptorSRV", kGPU, h.GPU(kInternalSRV).ptr,
++                             nullptr, kSRV};
++        Argument upload{L"InternalUploadHeapBufferVA", kVA, 0};
++        Argument gpu{L"InternalDefaultHeapBufferVA", kVA, 0};
++        if (!create.Encode(device, D3D12_META_COMMAND_PARAMETER_STAGE_CREATION,
++                           {{L"VariantIndex", kU64, variant},
++                            {L"UniqueEngineId", kU64, id},
++                            {L"TargetFormat", kU64, kColor},
++                            {L"SourceColorFormat", kU64, kColor},
++                            {L"SourceDepthFormat", kU64, kDepth},
++                            {L"ExposureScaleFormat", kU64, DXGI_FORMAT_UNKNOWN},
++                            {L"Flags", kU64, kForceLdr},
++                            {L"MaxSourceSizeWidth", kU64, kWidth},
++                            {L"MaxSourceSizeHeight", kU64, kHeight},
++                            {L"TargetSizeWidth", kU64, kTargetWidth},
++                            {L"TargetSizeHeight", kU64, kTargetHeight}}) ||
++            !init.Encode(device, D3D12_META_COMMAND_PARAMETER_STAGE_INITIALIZATION,
++                         {internalCPU, internalUAV, internalSRV, upload, gpu})) {
++            return false;
++        }
++        // Camera and exposure match the fixed lighting experiment. Motion
++        // is previous minus current in source pixels. Jitter is the projected
++        // geometry displacement at this low-level driver boundary.
++        return execute.Encode(
++            device, D3D12_META_COMMAND_PARAMETER_STAGE_EXECUTION,
++            {Float(L"TimeDeltaInSeconds", 1.f / 60),
++             {L"ExecuteFlags", kU64, 0, &flags},
++             {L"TargetTextureCPUDescriptor", kCPU, h.CPU(0, true).ptr, nullptr, kUAV},
++             {L"TargetTextureGPUDescriptor", kGPU, h.GPU(0).ptr, nullptr, kUAV},
++             {L"TargetRegionTop", kU64, 0},
++             {L"TargetRegionLeft", kU64, 0},
++             {L"TargetRegionBottom", kU64, kTargetHeight},
++             {L"TargetRegionRight", kU64, kTargetWidth},
++             {L"SourceColorDescriptor", kGPU, h.GPU(1).ptr, nullptr, kSRV},
++             {L"SourceColorRegionTop", kU64, 0},
++             {L"SourceColorRegionLeft", kU64, 0},
++             {L"SourceColorRegionBottom", kU64, kHeight},
++             {L"SourceColorRegionRight", kU64, kWidth},
++             {L"SourceDepthDescriptor", kGPU, h.GPU(2).ptr, nullptr, kSRV},
++             {L"SourceDepthRegionTop", kU64, 0},
++             {L"SourceDepthRegionLeft", kU64, 0},
++             {L"SourceDepthRegionBottom", kU64, kHeight},
++             {L"SourceDepthRegionRight", kU64, kWidth},
++             {L"MotionVectorsDescriptor", kGPU, h.GPU(3).ptr, nullptr, kSRV},
++             {L"MotionVectorsRegionTop", kU64, 0},
++             {L"MotionVectorsRegionLeft", kU64, 0},
++             {L"MotionVectorsRegionBottom", kU64, kHeight},
++             {L"MotionVectorsRegionRight", kU64, kWidth},
++             Float(L"MotionVectorScaleHoriz", 1),
++             Float(L"MotionVectorScaleVert", 1),
++             Float(L"CameraJitterHoriz", 0, &x),
++             Float(L"CameraJitterVert", 0, &y),
++             Float(L"ExposureScale", 1),
++             Float(L"PreExposure", 1),
++             Float(L"Sharpness", 0),
++             Float(L"CameraNear", 0.1f),
++             Float(L"CameraFar", 100),
++             Float(L"CameraFovAngleVert", 0.715584993f),
++             {L"ExposureScaleDescriptor", kGPU, h.GPU(4).ptr, nullptr, kSRV},
++             {L"IgnoreHistoryMaskDescriptor", kGPU, h.GPU(5).ptr, nullptr, kSRV},
++             {L"IgnoreHistoryMaskRegionTop", kU64, 0},
++             {L"IgnoreHistoryMaskRegionLeft", kU64, 0},
++             {L"IgnoreHistoryMaskRegionBottom", kU64, 0},
++             {L"IgnoreHistoryMaskRegionRight", kU64, 0},
++             {L"ReactiveMaskDescriptor", kGPU, h.GPU(6).ptr, nullptr, kSRV},
++             {L"ReactiveMaskRegionTop", kU64, 0},
++             {L"ReactiveMaskRegionLeft", kU64, 0},
++             {L"ReactiveMaskRegionBottom", kU64, 0},
++             {L"ReactiveMaskRegionRight", kU64, 0},
++             internalCPU,
++             internalUAV,
++             internalSRV,
++             upload,
++             gpu});
++    }
++};
++
++bool SelectProfile(ID3D12Device* device, ComPtr<ID3D12Device8>* native, UINT* variant) {
++    if (!device || sizeof(void*) != 8 || device->GetNodeCount() != 1 ||
++        FAILED(device->QueryInterface(IID_PPV_ARGS(native->ReleaseAndGetAddressOf())))) {
++        return false;
++    }
++    auto* d = native->Get();
++    std::array<D3D12_META_COMMAND_DESC, 128> commands{};
++    UINT count = 0;
++    if (FAILED(d->EnumerateMetaCommands(&count, nullptr)) || !count || count > commands.size() ||
++        FAILED(d->EnumerateMetaCommands(&count, commands.data())) || count > commands.size() ||
++        std::none_of(commands.begin(), commands.begin() + count,
++                     [](const auto& c) { return c.Id == kCommand; })) {
++        return false;
++    }
++
++    UINT variants = 0;
++    if (!Ask(d, Question::Count, &variants) || variants > 128) {
++        return false;
++    }
++    for (UINT i = 0; i < variants; ++i) {
++        Variant desc{};
++        Settings settings{};
++        // Attribution in this experiment requires the exact native variant,
++        // matching settings and parameter schema. Do not infer it by vendor.
++        if (Ask(d, Question::VariantInfo, &desc, i) && (desc.flags & kNativeVariant) &&
++            std::memcmp(desc.name.data(), "DLSS", sizeof("DLSS")) == 0 && desc.target == kColor &&
++            Ask(d, Question::SourceSettings, &settings, i) && settings.optimal.width == kWidth &&
++            settings.optimal.height == kHeight && settings.minimum.width <= kWidth &&
++            settings.maximum.width >= kWidth && settings.minimum.height <= kHeight &&
++            settings.maximum.height >= kHeight && settings.color == kColor &&
++            (settings.depth == kDepth || settings.depth == DXGI_FORMAT_D32_FLOAT)) {
++            *variant = i;
++            return true;
++        }
++    }
++    return false;
++}
++
++bool IsSupportedInternal(const InternalTexture& image) {
++    const auto& d = image.desc;
++    const auto& s = image.srv;
++    const auto& u = image.uav;
++    const auto& h = image.heap;
++    return h.Type == D3D12_HEAP_TYPE_DEFAULT && h.CreationNodeMask == 1 && h.VisibleNodeMask == 1 &&
++           h.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
++           h.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN &&
++           image.flags == D3D12_HEAP_FLAG_NONE &&
++           image.layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS &&
++           d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width &&
++           d.Width <= kTargetWidth && d.Height && d.Height <= kTargetHeight &&
++           d.DepthOrArraySize == 1 && d.MipLevels == 1 && d.SampleDesc.Count == 1 &&
++           !d.SampleDesc.Quality &&
++           (!d.Alignment || d.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) &&
++           d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
++           d.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS &&
++           (d.Format == DXGI_FORMAT_R16_FLOAT || d.Format == kMotion || d.Format == kColor) &&
++           s.Format == d.Format && u.Format == d.Format &&
++           s.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
++           u.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D &&
++           s.Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING &&
++           s.Texture2D.MipLevels == 1 && !s.Texture2D.MostDetailedMip && !s.Texture2D.PlaneSlice &&
++           s.Texture2D.ResourceMinLODClamp == 0 && !u.Texture2D.MipSlice && !u.Texture2D.PlaneSlice;
++}
++
++constexpr std::array<DXGI_FORMAT, 4> kTyped = {kColor, kColor, kDepth, kMotion};
++constexpr std::array<DXGI_FORMAT, 4> kTypeless = {
++    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
++    DXGI_FORMAT_R16G16_TYPELESS};
++
++bool Matches(ID3D12Resource* resource, UINT role) {
++    const auto d = resource->GetDesc();
++    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
++           d.Width == (role == 0 ? kTargetWidth : kWidth) &&
++           d.Height == (role == 0 ? kTargetHeight : kHeight) && d.DepthOrArraySize == 1 &&
++           d.MipLevels == 1 && d.SampleDesc.Count == 1 && !d.SampleDesc.Quality &&
++           (d.Format == kTyped[role] || d.Format == kTypeless[role]) &&
++           (role == 0 ? (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
++                      : (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0);
++}
++
++}  // namespace
++
++struct ExperimentalSuperResolution::State {
++    ComPtr<ID3D12Device8> native;
++    ComPtr<ID3D12MetaCommand> command;
++    ComPtr<ID3D12DescriptorHeap> visible;
++    ComPtr<ID3D12DescriptorHeap> shadow;
++    std::array<ComPtr<ID3D12Resource>, kMaxInternal> internal{};
++    // The queue validates texture generations and retains its placed resources
++    // through each submission. Keep only identities here, never dereference them.
++    std::array<uintptr_t, 4> identities{};
++    UINT count = 0;
++    Handles handles;
++    Program program;
++    bool initialized = false;
++
++    MaybeUnknownError Prepare(ID3D12Device* device) {
++        UINT variant = 0;
++        DAWN_INVALID_IF(!SelectProfile(device, &native, &variant),
++                        "The selected native super resolution profile is unavailable.");
++        D3D12_DESCRIPTOR_HEAP_DESC heap{};
++        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        heap.NumDescriptors = kDescriptorCount;
++        DAWN_TRY(CheckOutOfMemoryHRESULT(native->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&shadow)),
++                                         "Creating super resolution CPU descriptors"));
++        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++        DAWN_TRY(
++            CheckOutOfMemoryHRESULT(native->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&visible)),
++                                    "Creating super resolution GPU descriptors"));
++        handles = {visible->GetCPUDescriptorHandleForHeapStart(),
++                   shadow->GetCPUDescriptorHandleForHeapStart(),
++                   visible->GetGPUDescriptorHandleForHeapStart(),
++                   native->GetDescriptorHandleIncrementSize(heap.Type)};
++
++        LUID token{};
++        DAWN_INVALID_IF(!AllocateLocallyUniqueId(&token),
++                        "Could not allocate a fresh super resolution history.");
++        const UINT64 id = std::bit_cast<UINT64>(token);
++        DAWN_INVALID_IF(!program.Encode(native.Get(), variant, id, handles),
++                        "Unsupported super resolution parameter layout.");
++        const auto& create = program.create;
++        HRESULT hr = native->CreateMetaCommand(kCommand, 0, create.words.data(), create.size,
++                                               IID_PPV_ARGS(&command));
++        DAWN_INVALID_IF(hr == E_INVALIDARG || hr == E_NOINTERFACE || hr == DXGI_ERROR_UNSUPPORTED,
++                        "The driver declined the selected super resolution profile.");
++        DAWN_TRY(CheckOutOfMemoryHRESULT(hr, "Creating super resolution metacommand"));
++
++        BufferSizes sizes{};
++        DAWN_INVALID_IF(!Ask(native.Get(), Question::Buffers, &sizes, 0, id) || sizes.upload ||
++                            sizes.gpu ||
++                            !Ask(native.Get(), Question::InternalCount, &count, 0, id) || !count ||
++                            count > kMaxInternal,
++                        "Unsupported super resolution private resource requirements.");
++        UINT64 budget = 64ull * 1024 * 1024;
++        for (UINT i = 0; i < count; ++i) {
++            InternalTexture image{};
++            DAWN_INVALID_IF(!Ask(native.Get(), Question::InternalInfo, &image, i, id) ||
++                                !IsSupportedInternal(image),
++                            "Unsupported private super resolution texture.");
++            const auto allocation = native->GetResourceAllocationInfo2(0, 1, &image.desc, nullptr);
++            DAWN_INVALID_IF(!allocation.SizeInBytes || allocation.SizeInBytes > budget,
++                            "Super resolution private resources exceed the supported budget.");
++            budget -= allocation.SizeInBytes;
++            DAWN_TRY(CheckOutOfMemoryHRESULT(
++                native->CreateCommittedResource2(&image.heap, image.flags, &image.desc, kUAV,
++                                                 nullptr, nullptr, IID_PPV_ARGS(&internal[i])),
++                "Allocating super resolution history"));
++            auto* resource = internal[i].Get();
++            native->CreateShaderResourceView(resource, &image.srv, handles.CPU(kInternalSRV + i));
++            native->CreateUnorderedAccessView(resource, nullptr, &image.uav,
++                                              handles.CPU(kInternalUAV + i));
++            native->CreateUnorderedAccessView(resource, nullptr, &image.uav,
++                                              handles.CPU(kInternalUAV + i, true));
++        }
++        return {};
++    }
++
++    void BindImages(const std::array<ID3D12Resource*, 4>& resources) {
++        for (UINT i = 0; i < resources.size(); ++i) {
++            identities[i] = reinterpret_cast<uintptr_t>(resources[i]);
++        }
++        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
++        uav.Format = kColor;
++        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++        native->CreateUnorderedAccessView(resources[0], nullptr, &uav, handles.CPU(0));
++        native->CreateUnorderedAccessView(resources[0], nullptr, &uav, handles.CPU(0, true));
++        // Optional exposure, history and reactive mask slots need typed null SRVs.
++        for (UINT i = 1; i <= 6; ++i) {
++            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
++            srv.Format = i < 4 ? kTyped[i] : (i == 4 ? kDepth : DXGI_FORMAT_R8_UNORM);
++            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++            // The output must be opaque even for a newly allocated (all-zero)
++            // color input. This native variant otherwise propagates source alpha.
++            // Only the private input SRV changes. The original texture is untouched.
++            if (i == 1) {
++                srv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
++                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
++                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
++                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,
++                    D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
++            }
++            srv.Texture2D.MipLevels = 1;
++            native->CreateShaderResourceView(i < 4 ? resources[i] : nullptr, &srv, handles.CPU(i));
++        }
++    }
++};
++
++ExperimentalSuperResolution::ExperimentalSuperResolution() : mState(std::make_unique<State>()) {}
++ExperimentalSuperResolution::~ExperimentalSuperResolution() = default;
++
++// static
++bool ExperimentalSuperResolution::IsSupported(ID3D12Device* device) {
++    ComPtr<ID3D12Device8> native;
++    UINT variant = 0;
++    Program program;
++    // Query the profile and all three schemas without creating an engine or
++    // submitting work while the adapter's feature list is being assembled.
++    return SelectProfile(device, &native, &variant) &&
++           program.Encode(native.Get(), variant, 0, Handles{});
++}
++
++// static
++ResultOrUnknownError<std::unique_ptr<ExperimentalSuperResolution>>
++ExperimentalSuperResolution::Create(ID3D12Device* device) {
++    std::unique_ptr<ExperimentalSuperResolution> engine(new ExperimentalSuperResolution());
++    DAWN_TRY(engine->mState->Prepare(device));
++    return engine;
++}
++
++MaybeUnknownError ExperimentalSuperResolution::Record(ID3D12GraphicsCommandList4* list,
++                                                      ID3D12Resource* color,
++                                                      ID3D12Resource* depth,
++                                                      ID3D12Resource* motion,
++                                                      ID3D12Resource* output,
++                                                      float jitterX,
++                                                      float jitterY) {
++    State& s = *mState;
++    DAWN_INVALID_IF(!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
++                        !(std::abs(jitterX) < 0.5f && std::abs(jitterY) < 0.5f),
++                    "Invalid super resolution command list or jitter.");
++    const std::array<ID3D12Resource*, 4> resources = {output, color, depth, motion};
++    for (UINT i = 0; i < resources.size(); ++i) {
++        DAWN_INVALID_IF(
++            !resources[i] || !Matches(resources[i], i) ||
++                (s.initialized && reinterpret_cast<uintptr_t>(resources[i]) != s.identities[i]),
++            "Super resolution requires four matching, stable textures.");
++    }
++
++    // All checks and fallible allocation finish before writing to the list.
++    // No descriptor referenced by a previous command can be changed here.
++    if (!s.initialized) {
++        s.BindImages(resources);
++    }
++    auto& program = s.program;
++    auto& execute = program.execute;
++    execute.words[program.flags] = s.initialized ? 0 : kResetHistory;
++    execute.words[program.x] = std::bit_cast<UINT>(jitterX);
++    execute.words[program.y] = std::bit_cast<UINT>(jitterY);
++
++    ID3D12DescriptorHeap* heap = s.visible.Get();
++    list->SetDescriptorHeaps(1, &heap);
++    const auto clear = [&](UINT slot, ID3D12Resource* image) {
++        constexpr float zero[4] = {};
++        list->ClearUnorderedAccessViewFloat(s.handles.GPU(slot), s.handles.CPU(slot, true), image,
++                                            zero, 0, nullptr);
++    };
++    D3D12_RESOURCE_BARRIER barrier{};
++    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++    if (!s.initialized) {
++        for (UINT i = 0; i < s.count; ++i) {
++            clear(kInternalUAV + i, s.internal[i].Get());
++        }
++        list->ResourceBarrier(1, &barrier);
++        list->InitializeMetaCommand(s.command.Get(), program.init.words.data(), program.init.size);
++        list->ResourceBarrier(1, &barrier);
++        list->SetDescriptorHeaps(1, &heap);
++    }
++    // A zero clear also protects against an incomplete write by the driver.
++    clear(0, output);
++    list->ResourceBarrier(1, &barrier);
++    list->ExecuteMetaCommand(s.command.Get(), execute.words.data(), execute.size);
++    list->ResourceBarrier(1, &barrier);
++    s.initialized = true;
++    return {};
++}
++
++void ExperimentalSuperResolution::ReferenceUntilUnused(Device* device) {
++    // Dawn holds the COM objects through this submission's serial. The
++    // application can replace the engine for a cut without a CPU fence wait.
++    State& s = *mState;
++    device->ReferenceUntilUnused(s.command);
++    device->ReferenceUntilUnused(s.visible);
++    device->ReferenceUntilUnused(s.shadow);
++    for (UINT i = 0; i < s.count; ++i) {
++        device->ReferenceUntilUnused(s.internal[i]);
++    }
++}
++
++}  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/ExperimentalSuperResolution.h b/src/dawn/native/d3d12/ExperimentalSuperResolution.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b4f5d5eec1bff21fafef2a2451a70a0653a0e0a
+--- /dev/null
++++ b/src/dawn/native/d3d12/ExperimentalSuperResolution.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice, this
++//    list of conditions and the following disclaimer.
++//
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++//
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef SRC_DAWN_NATIVE_D3D12_EXPERIMENTALSUPERRESOLUTION_H_
++#define SRC_DAWN_NATIVE_D3D12_EXPERIMENTALSUPERRESOLUTION_H_
++
++#include <memory>
++
++#include "src/dawn/native/Error.h"
++#include "src/dawn/native/d3d12/d3d12_platform.h"
++
++namespace dawn::native::d3d12 {
++class Device;
++
++// One fixed 720p -> 1080p temporal history, owned by one queue. A reset
++// creates a new instance. Resource identities and descriptors stay immutable
++// from the first successful Record() until the last submission retires.
++class ExperimentalSuperResolution final {
++  public:
++    static bool IsSupported(ID3D12Device* device);
++    static ResultOrUnknownError<std::unique_ptr<ExperimentalSuperResolution>> Create(
++        ID3D12Device* device);
++
++    ~ExperimentalSuperResolution();
++    ExperimentalSuperResolution(const ExperimentalSuperResolution&) = delete;
++    ExperimentalSuperResolution& operator=(const ExperimentalSuperResolution&) = delete;
++
++    // Supply initialized non-pixel SRVs and a UAV on an isolated DIRECT list.
++    // This records a full output clear and the resolve, changing the active
++    // descriptor heap. The queue owns texture transitions and submission.
++    MaybeUnknownError Record(ID3D12GraphicsCommandList4* list,
++                             ID3D12Resource* color,
++                             ID3D12Resource* depth,
++                             ID3D12Resource* motion,
++                             ID3D12Resource* output,
++                             float jitterX,
++                             float jitterY);
++
++    // Retain the private engine objects before submission. The queue also
++    // retains the four application textures through the same serial.
++    void ReferenceUntilUnused(Device* device);
++
++  private:
++    ExperimentalSuperResolution();
++    struct State;
++    std::unique_ptr<State> mState;
++};
++
++}  // namespace dawn::native::d3d12
++
++#endif  // SRC_DAWN_NATIVE_D3D12_EXPERIMENTALSUPERRESOLUTION_H_
+diff --git a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+index a67626ef94f21bc6adef3f5cb22c1b2eb1b7c5bd..026461916cc72f6a10e1ac82b29099d872ddb604 100644
+--- a/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/PhysicalDeviceD3D12.cpp
+@@ -43,6 +43,7 @@
+ #include "src/dawn/native/d3d/D3DError.h"
+ #include "src/dawn/native/d3d12/BackendD3D12.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/ExperimentalSuperResolution.h"
+ #include "src/dawn/native/d3d12/PlatformFunctionsD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/utils/compiler.h"
+@@ -180,6 +181,12 @@ void PhysicalDevice::InitializeSupportedFeaturesImpl() {
+     EnableFeature(Feature::DawnLoadResolveTexture);
+     EnableFeature(Feature::DawnPartialLoadResolveTexture);
+
++    // Defer probing the driver's optional meta-command until the application has opted
++    // into both experimental and unsafe APIs. See ValidateFeatureSupportedWithTogglesImpl.
++    if (gpu_info::IsNvidia(GetVendorId())) {
++        EnableFeature(Feature::ChromiumExperimentalSuperResolution);
++    }
++
+     if (AreTimestampQueriesSupported()) {
+         EnableFeature(Feature::TimestampQuery);
+         EnableFeature(Feature::ChromiumExperimentalTimestampQueryInsidePasses);
+@@ -500,6 +507,13 @@ FeatureValidationResult PhysicalDevice::ValidateFeatureSupportedWithTogglesImpl(
+
+     // Validate applied shader version.
+     switch (feature) {
++        case wgpu::FeatureName::ChromiumExperimentalSuperResolution:
++            if (!gpu_info::IsNvidia(GetVendorId()) ||
++                !ExperimentalSuperResolution::IsSupported(mD3d12Device.Get())) {
++                return FeatureValidationResult(
++                    "The D3D12 driver does not support the experimental super resolution profile.");
++            }
++            break;
+         // The feature `shader-f16` requires using shader model 6.2 or higher.
+         // Note: DXC is enabled for this feature at this point in the code.
+         case wgpu::FeatureName::ShaderF16: {
+diff --git a/src/dawn/native/d3d12/QueueD3D12.cpp b/src/dawn/native/d3d12/QueueD3D12.cpp
+index 3bb0c3c467932d1b533838f2a0620f90a2954dea..6589d702094649cde738cb33aa71e775e47914f6 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.cpp
++++ b/src/dawn/native/d3d12/QueueD3D12.cpp
+@@ -32,19 +32,77 @@
+
+ #include "dawn/platform/DawnPlatform.h"
+ #include "src/dawn/common/Math.h"
++#include "src/dawn/native/AsyncTask.h"
+ #include "src/dawn/native/CommandValidation.h"
+ #include "src/dawn/native/Commands.h"
+ #include "src/dawn/native/DynamicUploader.h"
+ #include "src/dawn/native/d3d/D3DError.h"
+ #include "src/dawn/native/d3d12/CommandBufferD3D12.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
++#include "src/dawn/native/d3d12/ExperimentalSuperResolution.h"
+ #include "src/dawn/native/d3d12/SharedFenceD3D12.h"
++#include "src/dawn/native/d3d12/TextureD3D12.h"
+ #include "src/dawn/native/d3d12/UtilsD3D12.h"
+ #include "src/dawn/platform/tracing/TraceEvent.h"
+ #include "src/utils/compiler.h"
+
+ namespace dawn::native::d3d12 {
+
++// Build at most one untouched history for the next cut. D3D12 device methods
++// are free-threaded. The worker retains its own COM reference and never touches
++// a Dawn device, queue, client texture, descriptor in use, or command list.
++class PendingSuperResolution final : public AsyncTask {
++  public:
++    PendingSuperResolution(AsyncTaskManager* manager,
++                           ComPtr<ID3D12Device> native,
++                           std::unique_ptr<ExperimentalSuperResolution> retired)
++        : AsyncTask(manager,
++                    [this, native = std::move(native), retired = std::move(retired)]() mutable {
++                        TRACE_EVENT(DAWN_TRACE_CATEGORY(), "SuperResolution::PrepareStandby");
++                        // ReferenceUntilUnused still owns anything the GPU needs.
++                        retired.reset();
++                        if (mSlot->discard) {
++                            return;
++                        }
++                        auto next = ExperimentalSuperResolution::Create(native.Get());
++                        if (next.IsError()) {
++                            // Optional speculative work has no client error scope. Retry
++                            // the normal, fallible creation path on an actual request.
++                            TRACE_EVENT_INSTANT(DAWN_TRACE_CATEGORY(),
++                                                "SuperResolution::StandbyFailed");
++                            (void)next.AcquireError();
++                            return;
++                        }
++                        auto engine = next.AcquireSuccess();
++                        mSlot.Use([&](auto slot) {
++                            if (!slot->discard) {
++                                slot->engine = std::move(engine);
++                            }
++                        });
++                    }) {}
++
++    std::unique_ptr<ExperimentalSuperResolution> Take() {
++        DAWN_ASSERT(IsCompleted());
++        return mSlot.Use([](auto slot) { return std::move(slot->engine); });
++    }
++
++    void Discard() {
++        // Drop a ready result outside the lock. A running task must dispose of
++        // its new engine instead of publishing it after the trim.
++        mSlot.Use([](auto slot) {
++            slot->discard = true;
++            return std::move(slot->engine);
++        });
++    }
++
++  private:
++    struct Slot {
++        bool discard = false;
++        std::unique_ptr<ExperimentalSuperResolution> engine;
++    };
++    MutexProtected<Slot> mSlot;
++};
++
+ // static
+ ResultOrError<Ref<Queue>> Queue::Create(Device* device, const QueueDescriptor* descriptor) {
+     Ref<Queue> queue = AcquireRef(new Queue(device, descriptor));
+@@ -85,6 +143,10 @@ void Queue::DestroyImpl(DestroyReason reason) {
+     // Immediately forget about all pending commands for the case where device is lost on its
+     // own and WaitForIdleForDestruction isn't called.
+     mPendingCommands.Release();
++    mHasPassiveCommands = false;
++    mSuperResolutionHistorySerial = kBeginningOfGPUTime;
++    mNextSuperResolution = nullptr;
++    mSuperResolution.reset();
+     mCommandQueue.Reset();
+
+     // Release the shared fence here to prevent a ref-cycle with the device, but do not destroy the
+@@ -123,6 +185,128 @@ MaybeError Queue::SubmitImpl(Span<CommandBufferBase* const> commands) {
+     return SubmitPendingCommandsImpl();
+ }
+
++void Queue::DiscardSuperResolutionStandby() {
++    DAWN_ASSERT(GetDevice()->IsLockedByCurrentThreadIfNeeded());
++    if (mNextSuperResolution) {
++        TRACE_EVENT_INSTANT(DAWN_TRACE_CATEGORY(), "SuperResolution::DiscardStandby");
++        mNextSuperResolution->Discard();
++    }
++}
++
++MaybeUnknownError Queue::ExperimentalReconstructFrameImpl(TextureBase* color,
++                                                          TextureBase* depth,
++                                                          TextureBase* motion,
++                                                          TextureBase* destination,
++                                                          float jitterX,
++                                                          float jitterY,
++                                                          bool reset) {
++    Device* device = ToBackend(GetDevice());
++    DAWN_ASSERT(device->IsLockedByCurrentThreadIfNeeded());
++    DAWN_INVALID_IF(!device->HasFeature(Feature::ChromiumExperimentalSuperResolution),
++                    "Super resolution requires the ChromiumExperimentalSuperResolution feature.");
++
++    // QueueBase validates object ownership, access, format and dimensions. Each role has
++    // a distinct format/size pair, so textures tagged at reset cannot change roles.
++    DAWN_INVALID_IF(
++        !reset && (!mSuperResolution || mSuperResolutionHistorySerial == kBeginningOfGPUTime),
++        "The first super resolution frame requires reset=true.");
++    const std::array<Texture*, 4> textures = {ToBackend(color), ToBackend(depth), ToBackend(motion),
++                                              ToBackend(destination)};
++    for (size_t i = 0; i < textures.size(); ++i) {
++        Texture* texture = textures[i];
++        DAWN_TRY(texture->ValidateSuperResolutionResource(texture == textures.back()));
++        for (size_t j = 0; j < i; ++j) {
++            DAWN_INVALID_IF(texture->GetD3D12Resource() == textures[j]->GetD3D12Resource(),
++                            "Super resolution textures cannot alias a D3D12 resource.");
++        }
++        const auto historySerial = texture->GetSuperResolutionHistorySerial();
++        DAWN_INVALID_IF(!reset && historySerial != mSuperResolutionHistorySerial,
++                        "Changing super resolution textures requires reset=true.");
++    }
++
++    // A rejected reset leaves the previous history available for its original textures.
++    std::unique_ptr<ExperimentalSuperResolution> replacement;
++    if (reset) {
++        // IsCompleted synchronizes with publication of the result. Never wait
++        // for a worker while holding the device lock.
++        if (mNextSuperResolution && mNextSuperResolution->IsCompleted()) {
++            replacement = mNextSuperResolution->Take();
++            mNextSuperResolution = nullptr;
++        }
++        if (replacement) {
++            TRACE_EVENT_INSTANT(DAWN_TRACE_CATEGORY(), "SuperResolution::UsedStandby");
++        } else {
++            TRACE_EVENT(DAWN_TRACE_CATEGORY(), "SuperResolution::CreateInline");
++            DAWN_TRY_ASSIGN(replacement,
++                            ExperimentalSuperResolution::Create(device->GetD3D12Device()));
++        }
++    }
++    auto* engine = reset ? replacement.get() : mSuperResolution.get();
++
++    // Once submission begins, failure may leave the allocator or list unusable. A
++    // preflight allocation failure can still be returned as a scoped out-of-memory error.
++    auto submit = [this]() -> MaybeError {
++        auto result = SubmitPendingCommandsImpl();
++        if (result.IsError()) {
++            auto error = result.AcquireError();
++            if (error->GetType() == InternalErrorType::OutOfMemory) {
++                error->SetType(InternalErrorType::Unrecoverable);
++            }
++            return std::move(error);
++        }
++        return {};
++    };
++
++    // Record on an isolated DIRECT list. Include passive queue writes in the preceding
++    // submission. Closing the native list immediately keeps its descriptor heaps and
++    // meta-command state from leaking into subsequent Dawn commands.
++    if (mPendingCommands.NeedsSubmit() || mHasPassiveCommands) {
++        mPendingCommands.SetNeedsSubmit();
++        DAWN_TRY(submit());
++    }
++    auto* list = mPendingCommands.GetCommandList4();
++    DAWN_INVALID_IF(!list, "Super resolution requires ID3D12GraphicsCommandList4.");
++    CommandRecordingContext* context = GetPendingCommandContext();
++    for (Texture* texture : textures) {
++        DAWN_TRY(texture->PrepareSuperResolutionResource(context, texture == textures.back()));
++    }
++
++    // The bridge checks all fallible conditions before modifying the command list,
++    // clears the complete output, and orders UAV writes on both sides of the dispatch.
++    DAWN_TRY(engine->Record(list, textures[0]->GetD3D12Resource(), textures[1]->GetD3D12Resource(),
++                            textures[2]->GetD3D12Resource(), textures[3]->GetD3D12Resource(),
++                            jitterX, jitterY));
++    // Keep descriptor targets and the private engine resources alive through this
++    // submission, even when the application immediately destroys a texture or resets.
++    // Dawn's texture allocator separately defers recycling the backing allocations.
++    const ExecutionSerial serial = GetPendingCommandSerial();
++    for (Texture* texture : textures) {
++        device->ReferenceUntilUnused(ComPtr<ID3D12Resource>(texture->GetD3D12Resource()));
++    }
++    engine->ReferenceUntilUnused(device);
++    DAWN_TRY(submit());
++    std::unique_ptr<ExperimentalSuperResolution> retired;
++    if (reset) {
++        retired = std::exchange(mSuperResolution, std::move(replacement));
++        mSuperResolutionHistorySerial = serial;
++        for (Texture* texture : textures) {
++            texture->SetSuperResolutionHistorySerial(serial);
++        }
++    }
++#if !defined(DAWN_ENABLE_ERROR_INJECTION)
++    // Wait for a second successful reconstruction. A single image should not
++    // pay for another engine during device teardown. Subsequent resets can
++    // retire the previous engine and prepare the next one in the same task.
++    // Keep the test injector deterministic and off the worker thread.
++    if (!mNextSuperResolution && (!reset || retired)) {
++        mNextSuperResolution = device->GetAsyncTaskManager()->PostTask<PendingSuperResolution>(
++            ComPtr<ID3D12Device>(device->GetD3D12Device()), std::move(retired));
++    }
++#endif
++    // Retire completed resources and service the queue just like QueueBase::SubmitInternal.
++    return device->Tick();
++}
++
+ MaybeError Queue::SubmitPendingCommandsImpl() {
+     Device* device = ToBackend(GetDevice());
+     DAWN_ASSERT(device->IsLockedByCurrentThreadIfNeeded());
+@@ -209,6 +393,8 @@ MaybeError Queue::WaitForIdleForDestructionImpl() {
+ CommandRecordingContext* Queue::GetPendingCommandContext(SubmitMode submitMode) {
+     if (submitMode == SubmitMode::Normal) {
+         mPendingCommands.SetNeedsSubmit();
++    } else {
++        mHasPassiveCommands = true;
+     }
+     return &mPendingCommands;
+ }
+@@ -264,6 +450,7 @@ MaybeError Queue::OpenPendingCommands() {
+
+     mLastAllocatorUsed = freeIndex;
+     mPendingCommands.Open(mCommandAllocators[mLastAllocatorUsed].list);
++    mHasPassiveCommands = false;
+     return {};
+ }
+
+diff --git a/src/dawn/native/d3d12/QueueD3D12.h b/src/dawn/native/d3d12/QueueD3D12.h
+index 23136892c24f476106190f84671a92056482a41a..a83f83dd3648f3f71ee6970f09407454714863b5 100644
+--- a/src/dawn/native/d3d12/QueueD3D12.h
++++ b/src/dawn/native/d3d12/QueueD3D12.h
+@@ -42,12 +42,15 @@
+ namespace dawn::native::d3d12 {
+
+ class Device;
++class ExperimentalSuperResolution;
++class PendingSuperResolution;
+ class SharedFence;
+
+ class Queue final : public d3d::Queue {
+   public:
+     static ResultOrError<Ref<Queue>> Create(Device* device, const QueueDescriptor* descriptor);
+
++    void DiscardSuperResolutionStandby();
+     MaybeError NextSerial();
+     MaybeError WaitForSerial(ExecutionSerial serial);
+     CommandRecordingContext* GetPendingCommandContext(SubmitMode submitMode = SubmitMode::Normal);
+@@ -66,6 +69,13 @@ class Queue final : public d3d::Queue {
+     void DestroyImpl(DestroyReason reason) override;
+     MaybeError SubmitPendingCommandsImpl() override;
+     MaybeError SubmitImpl(Span<CommandBufferBase* const> commands) override;
++    MaybeUnknownError ExperimentalReconstructFrameImpl(TextureBase* color,
++                                                       TextureBase* depth,
++                                                       TextureBase* motion,
++                                                       TextureBase* destination,
++                                                       float jitterX,
++                                                       float jitterY,
++                                                       bool reset) override;
+     bool HasPendingCommands() const override;
+     ResultOrError<ExecutionSerial> CheckAndUpdateCompletedSerials() override;
+     void ForceEventualFlushOfCommands() override;
+@@ -84,5 +94,10 @@ class Queue final : public d3d::Queue {
+     Ref<SharedFence> mSharedFence;
+
+     CommandRecordingContext mPendingCommands;
++    // Passive staging uploads can exist on a list even when NeedsSubmit() is false.
++    bool mHasPassiveCommands = false;
++    std::unique_ptr<ExperimentalSuperResolution> mSuperResolution;
++    Ref<PendingSuperResolution> mNextSuperResolution;
++    ExecutionSerial mSuperResolutionHistorySerial = kBeginningOfGPUTime;
+     ComPtr<ID3D12CommandQueue> mCommandQueue;
+     ComPtr<ID3D12SharingContract> mD3d12SharingContract;
