@@ -1,0 +1,33 @@
+{
+  "vendor": "amd",
+  "architecture": "rdna-2",
+  "description": "D3D12 driver version 32.0.21030.2001",
+  "adapterName": "Radeon",
+  "addonSHA256": "b01e7d7e8fa803bc413da78d80b1abfda6ce6f374299cd71e5a6adc4a7c9b4ba",
+  "speeds": [
+    [
+      3.25,
+      0
+    ],
+    [
+      -3.25,
+      0
+    ],
+    [
+      0,
+      3.25
+    ],
+    [
+      0,
+      -3.25
+    ]
+  ],
+  "modes": [
+    "input",
+    "zero",
+    "reversed",
+    "output",
+    "jittered"
+  ],
+  "sha256": "3d16de0f952954f2b2f364f781048f966d9df2600b2b33305e95bff6ce8f4d31"
+}

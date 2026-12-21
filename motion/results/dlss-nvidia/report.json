@@ -1,0 +1,33 @@
+{
+  "vendor": "nvidia",
+  "architecture": "lovelace",
+  "description": "D3D12 driver version 32.0.16.2147",
+  "adapterName": "RTX 4080",
+  "addonSHA256": "782baf99c52e780212b4702f93f1df5c6a059283797877d364592379ae81ca50",
+  "speeds": [
+    [
+      3.25,
+      0
+    ],
+    [
+      -3.25,
+      0
+    ],
+    [
+      0,
+      3.25
+    ],
+    [
+      0,
+      -3.25
+    ]
+  ],
+  "modes": [
+    "input",
+    "zero",
+    "reversed",
+    "output",
+    "jittered"
+  ],
+  "sha256": "95eaebf9aa0cfe5465a9c03ee5d51d5eba33c4659921ab167fb50973ec969288"
+}
