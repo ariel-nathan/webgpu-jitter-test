@@ -1,0 +1,258 @@
+{
+  "label": "amd rdna-2",
+  "driver": "D3D12 driver version 32.0.21030.2001",
+  "requestedAdapter": "Radeon",
+  "addonSHA256": "b01e7d7e8fa803bc413da78d80b1abfda6ce6f374299cd71e5a6adc4a7c9b4ba",
+  "sha256": "92ee233f4ca84ad9bd9b56c3b2af080faa73a84b5e5bc182a7bb1cd7c71fb4a9",
+  "report": {
+    "ok": true,
+    "errors": [],
+    "feature": "chromium-experimental-super-resolution",
+    "input": [
+      1280,
+      720
+    ],
+    "output": [
+      1920,
+      1080
+    ],
+    "frames": 128,
+    "resets": 9,
+    "readbacks": 9,
+    "axis": "Y",
+    "projectedOffsets": [
+      [
+        0.16666666666666663,
+        -0.25
+      ],
+      [
+        -0.3888888888888889,
+        0.25
+      ],
+      [
+        -0.05555555555555558,
+        -0.375
+      ],
+      [
+        0.2777777777777777,
+        0.125
+      ],
+      [
+        -0.2777777777777778,
+        -0.125
+      ],
+      [
+        0.05555555555555558,
+        0.375
+      ],
+      [
+        0.38888888888888884,
+        -0.4375
+      ],
+      [
+        -0.46296296296296297,
+        0.0625
+      ],
+      [
+        -0.12962962962962965,
+        -0.1875
+      ],
+      [
+        0.20370370370370372,
+        0.3125
+      ],
+      [
+        -0.35185185185185186,
+        -0.3125
+      ],
+      [
+        -0.018518518518518545,
+        0.1875
+      ],
+      [
+        0.31481481481481466,
+        -0.0625
+      ],
+      [
+        -0.24074074074074076,
+        0.4375
+      ],
+      [
+        0.09259259259259256,
+        -0.46875
+      ],
+      [
+        0.4259259259259258,
+        0.03125
+      ],
+      [
+        -0.42592592592592593,
+        -0.21875
+      ],
+      [
+        -0.16666666666666666,
+        0
+      ]
+    ],
+    "pixelsChecked": 18662400,
+    "finiteRGB": true,
+    "alphaOne": true,
+    "metric": "linear red",
+    "bandsTopToBottom": [
+      "gray40",
+      "gray25",
+      "textured25"
+    ],
+    "guardPixels": 24,
+    "scoredPixelsPerBand": 584064,
+    "fresh": {
+      "gray40": {
+        "statelessMinimumRMSE": 0.282842712474619,
+        "pooledRMSE": 0.2828427437760012,
+        "pairDifferenceRMS": 0,
+        "commonRMSE": 0.0001330636929575311,
+        "signedRMSE": 0.28284271247601606,
+        "phaseTransfer": 0,
+        "signedMSEGain": -9.878764473114643e-12,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "gray25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.17677673408191666,
+        "pairDifferenceRMS": 0,
+        "commonRMSE": 0.00011710110451026396,
+        "signedRMSE": 0.1767766952966369,
+        "phaseTransfer": 0,
+        "signedMSEGain": -2.220446049250313e-16,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "textured25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.17931194458840688,
+        "pairDifferenceRMS": 0,
+        "commonRMSE": 0.030046188977570838,
+        "signedRMSE": 0.1767766952966369,
+        "phaseTransfer": 0,
+        "signedMSEGain": -2.220446049250313e-16,
+        "belowBound": false,
+        "passesMargins": false
+      }
+    },
+    "normal": {
+      "gray40": {
+        "statelessMinimumRMSE": 0.282842712474619,
+        "pooledRMSE": 0.2826948150895701,
+        "pairDifferenceRMS": 0.00033917061672049685,
+        "commonRMSE": 0.00016958530836024842,
+        "signedRMSE": 0.2826947642234454,
+        "phaseTransfer": 0.0005231189957679163,
+        "signedMSEGain": 0.0010458785081324251,
+        "belowBound": true,
+        "passesMargins": false
+      },
+      "gray25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.17663965071675192,
+        "pairDifferenceRMS": 0.00031265288358950334,
+        "commonRMSE": 0.00017791749440696959,
+        "signedRMSE": 0.17663956111443807,
+        "phaseTransfer": 0.0007758381960816796,
+        "signedMSEGain": 0.0015508943775581763,
+        "belowBound": true,
+        "passesMargins": false
+      },
+      "textured25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.10242442992186708,
+        "pairDifferenceRMS": 0.19450625456039405,
+        "commonRMSE": 0.03312509024127297,
+        "signedRMSE": 0.09692003013478163,
+        "phaseTransfer": 0.5010348563912197,
+        "signedMSEGain": 0.6994082482775366,
+        "belowBound": true,
+        "passesMargins": true
+      }
+    },
+    "reversedY": {
+      "gray40": {
+        "statelessMinimumRMSE": 0.282842712474619,
+        "pooledRMSE": 0.28299073581570305,
+        "pairDifferenceRMS": 0.00033917061672049685,
+        "commonRMSE": 0.00016958530836024842,
+        "signedRMSE": 0.28299068500276864,
+        "phaseTransfer": -0.0005231189957679163,
+        "signedMSEGain": -0.00104659747920266,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "gray25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.1769165537998879,
+        "pairDifferenceRMS": 0.0003211920522455625,
+        "commonRMSE": 0.00016611819048313337,
+        "signedRMSE": 0.17691647581041012,
+        "phaseTransfer": -0.0007906179534691405,
+        "signedMSEGain": -0.0015820612216139729,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "textured25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.26831230115444804,
+        "pairDifferenceRMS": 0.19078147546325896,
+        "commonRMSE": 0.03332489365511098,
+        "signedRMSE": 0.2662347505748841,
+        "phaseTransfer": -0.4885047930989798,
+        "signedMSEGain": -1.2681901572374645,
+        "belowBound": false,
+        "passesMargins": false
+      }
+    },
+    "zeroY": {
+      "gray40": {
+        "statelessMinimumRMSE": 0.282842712474619,
+        "pooledRMSE": 0.2828770000317724,
+        "pairDifferenceRMS": 0.00032646811329804424,
+        "commonRMSE": 0.0001864413998588589,
+        "signedRMSE": 0.2828769385909353,
+        "phaseTransfer": -0.00012084838462596066,
+        "signedMSEGain": -0.00024202983224719254,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "gray25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.17681011499881172,
+        "pairDifferenceRMS": 0.00031266463396017747,
+        "commonRMSE": 0.00017790200682282612,
+        "signedRMSE": 0.17681002549846825,
+        "phaseTransfer": -0.00018817083161049136,
+        "signedMSEGain": -0.00037712373660792053,
+        "belowBound": false,
+        "passesMargins": false
+      },
+      "textured25": {
+        "statelessMinimumRMSE": 0.17677669529663687,
+        "pooledRMSE": 0.18898981415419755,
+        "pairDifferenceRMS": 0.12034870798810758,
+        "commonRMSE": 0.03249849616786927,
+        "signedRMSE": 0.1861746427440244,
+        "phaseTransfer": 0.003359284443785271,
+        "signedMSEGain": -0.10915192322768408,
+        "belowBound": false,
+        "passesMargins": false
+      }
+    },
+    "resetError": {
+      "rms": 0,
+      "maxAbs": 0
+    },
+    "replayError": {
+      "rms": 0,
+      "maxAbs": 0
+    },
+    "texturedMinusGraySignedGain": 0.6978573538999784
+  }
+}

@@ -9,7 +9,6 @@ import { phaseSelfTest } from './phase.mjs';
 const width = 1920 - 48;
 const height = 360 - 48;
 const pixels = width * height;
-const cases = ['normal', 'reversedX', 'zeroX'];
 
 function half(bits) {
   const e = (bits >> 10) & 31;
@@ -20,22 +19,28 @@ function half(bits) {
 }
 
 // Derive the reference from source pixel centers independently of the shader.
-const target = Array.from({length: width}, (_, x) =>
-  0.25 * Math.sin(Math.PI * ((x + 24 + 0.5) / 1.5 - 0.5)));
+const target = Array.from({length: 1920}, (_, x) =>
+  0.25 * Math.sin(Math.PI * ((x + 0.5) / 1.5 - 0.5)));
 
-function signedRMSE(red, start) {
+function signedRMSE(red, start, axis) {
   let sum = 0;
   for (let i = 0; i < pixels; ++i) {
     const a = half(red.getUint16(2 * (start + i), true));
     const b = half(red.getUint16(2 * (start + pixels + i), true));
-    const error = (a - b) / 2 - target[i % width];
+    const coordinate = axis === 'X' ? 24 + i % width : 744 + Math.floor(i / width);
+    const error = (a - b) / 2 - target[coordinate];
     sum += error * error;
   }
   return Math.sqrt(sum / pixels);
 }
 
-function verify(folder) {
+function verify(folder, id) {
   const {label, sha256, report} = JSON.parse(readFileSync(join(folder, 'report.json')));
+  const axis = report.axis ?? 'X';
+  assert(axis === 'X' || axis === 'Y');
+  if (id) assert.equal(axis, id.endsWith('-y') ? 'Y' : 'X');
+  assert.equal(report.projectedOffsets.at(-1)[axis === 'X' ? 0 : 1], 0);
+  const cases = ['normal', 'reversed' + axis, 'zero' + axis];
   const size = 2 * pixels * 2 * cases.length;
   const bytes = gunzipSync(readFileSync(join(folder, 'red.f16.gz')), {maxOutputLength: size});
   assert.equal(bytes.length, size);
@@ -43,21 +48,26 @@ function verify(folder) {
   const red = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const scores = {};
   for (const [i, key] of cases.entries()) {
-    const actual = signedRMSE(red, 2 * pixels * i);
+    const actual = signedRMSE(red, 2 * pixels * i, axis);
     const recorded = report[key].textured25.signedRMSE;
     assert(Math.abs(actual - recorded) < 1e-12, key + ' in ' + folder + ' differs from the report');
     scores[key] = actual.toFixed(6);
   }
-  console.log(label.padEnd(24), scores.normal, scores.zeroX, scores.reversedX);
+  console.log((id || label).padEnd(24), axis, scores.normal, scores['zero'+axis], scores['reversed'+axis]);
 }
 
 const {sourcePairsChecked} = phaseSelfTest();
 console.log('CPU checks passed for', sourcePairsChecked, 'input pairs');
-console.log('Signed RMSE'.padEnd(24), 'declared   zero X   reversed X');
+console.log('Signed RMSE'.padEnd(24), '  declared   zero     reversed');
 const folders = process.argv.slice(2);
 if (folders.length) {
-  folders.forEach(verify);
+  folders.forEach(folder => verify(folder));
 } else {
   const root = dirname(fileURLToPath(import.meta.url));
-  for (const id of ['fsr-nvidia', 'fsr-amd', 'dlss-nvidia']) verify(join(root, 'results', id));
+  for (const suffix of ['', '-y']) {
+    for (const name of ['fsr-nvidia', 'fsr-amd', 'dlss-nvidia']) {
+      const id = name + suffix;
+      verify(join(root, 'results', id), id);
+    }
+  }
 }

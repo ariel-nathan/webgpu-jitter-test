@@ -5,9 +5,9 @@ import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { checkPhase } from './phase.mjs';
 
-const [addon, name, folder] = process.argv.slice(2);
-if (!addon || !name || !folder) {
-  throw Error('Usage: node capture.mjs <path/to/dawn.node> <adapter substring> <new directory>');
+const [addon, name, folder, axis='X'] = process.argv.slice(2);
+if (!addon || !name || !folder || !['X','Y'].includes(axis)) {
+  throw Error('Usage: node capture.mjs <path/to/dawn.node> <adapter substring> <new directory> [X|Y]');
 }
 const addonSHA256 = createHash('sha256').update(readFileSync(addon)).digest('hex');
 const {create, globals} = createRequire(import.meta.url)(resolve(addon));
@@ -38,12 +38,12 @@ function onReadback(rgba) {
   }
 }
 
-const report = await checkPhase(source, globals, {halton: true, zeroX: true, replay: true, onReadback});
+const report = await checkPhase(source, globals, {axis, halton: true, ['zero'+axis]: true, replay: true, onReadback});
 if (index !== 9 || offset !== pixels.length) throw Error('Unexpected readback count');
 const sha256 = createHash('sha256').update(pixels).digest('hex');
 mkdirSync(folder);
 writeFileSync(join(folder, 'red.f16.gz'), gzipSync(pixels));
 const record = {label, driver, requestedAdapter: name, addonSHA256, sha256, report};
 writeFileSync(join(folder, 'report.json'), JSON.stringify(record, null, 2) + '\n');
-for (const key of ['normal', 'zeroX', 'reversedX']) console.log(key, report[key].textured25.signedRMSE);
+for (const key of ['normal', 'zero'+axis, 'reversed'+axis]) console.log(key, report[key].textured25.signedRMSE);
 if (report.errors.length) console.warn('Fixture observations:', report.errors);

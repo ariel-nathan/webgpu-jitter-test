@@ -18,15 +18,19 @@ const bands = swap => swap ? ['gray40','textured25','gray25'] : ['gray40','gray2
 const requireValue = (ok,msg) => { if(!ok) throw new Error('checkPhase: '+msg); };
 
 // Geometry displacement j moves a sample to (i+.5-jx, k+.5-jy).
-// The final x=0 uniform is bit-identical for both signs. The metadata
+// The primary axis is zero at the last sample for both signs. The metadata
 // multiplier is deliberately absent here so the ablation never changes pixels.
 function params(sign, [jx,jy], swap) {
   return new Float32Array([jx===0 ? 0 : sign*Math.sin(-pi*jx),
     C*Math.cos(pi*jy/2), C*Math.sin(pi*jy/2), Number(swap)]);
 }
-function metadata([x,y], multiplier) { return [x && multiplier ? x*multiplier : 0,y]; }
+function metadata([signal,background], multiplier, vertical=false) {
+  const shift=signal && multiplier ? signal*multiplier : 0;
+  return vertical ? [background,shift] : [shift,background];
+}
 
 const shader = /* wgsl */ `
+override vertical: bool = false;
 @group(0) @binding(0) var<uniform> u: vec4f;
 @vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
   let p = array<vec2f,3>(vec2f(-1.0,-1.0),vec2f(3.0,-1.0),vec2f(-1.0,3.0));
@@ -39,27 +43,29 @@ struct Out {
 }
 @fragment fn fs(@builtin(position) p:vec4f) -> Out {
   let row = u32(p.y);
+  let axes = select(p.xy,p.yx,vertical);
   let textured = select(row >= 480u, (row >= 240u && row < 480u), (u.w > 0.5));
   let pattern = array<f32,4>(u.y,u.z,-u.y,-u.z);
-  let base = 0.5 + select(0.0,pattern[row % 4u],textured);
+  let base = 0.5 + select(0.0,pattern[u32(axes.y) % 4u],textured);
   let delta = select(0.25,0.4,row < 240u) * u.x;
-  let v = base + select(delta,-delta,(u32(p.x) & 1u) != 0u);
+  let v = base + select(delta,-delta,(u32(axes.x) & 1u) != 0u);
   return Out(vec4f(v,v,v,1.0),0.5,vec2f(0.0));
 }
 `;
 
 // For targets B±Q and outputs M±D, the pooled MSE is exactly
 // mean((M-B)^2) + mean((D-Q)^2). Current-only output implies D=0.
-// At scale 1.5 the horizontal sine is the triplet [-1/2, 1, -1/2].
-function score(a,b,swap) {
+// At scale 1.5 the sine on the tested axis is the triplet [-1/2, 1, -1/2].
+function score(a,b,swap,vertical=false) {
   const out={};
   for(const [i,name] of bands(swap).entries()) {
     const amplitude=i===0 ? .4 : .25, bound=amplitude/Math.SQRT2;
     let common=0, signed=0, split=0, dot=0;
     for(let y=i*rows+guard; y<(i+1)*rows-guard; ++y) {
-      const base=.5+(name==='textured25' ? C*Math.cos(pi*((y+.5)*h/H-.5)/2) : 0);
       for(let x=guard,p=y*W+guard; x<W-guard; ++x,++p) {
-        const q=amplitude*(x%3===1 ? 1 : -.5);
+        const cross=vertical ? x : y;
+        const base=.5+(name==='textured25' ? C*Math.cos(pi*((cross+.5)/1.5-.5)/2) : 0);
+        const q=amplitude*((vertical ? y : x)%3===1 ? 1 : -.5);
         const m=.5*(a[p]+b[p]), d=.5*(a[p]-b[p]);
         common+=(m-base)**2;
         signed+=(d-q)**2;
@@ -100,7 +106,11 @@ function halfTable() {
 }
 
 export async function checkPhase(gpu, globals=globalThis, options={}) {
-  const swap=options.swap===true, zeroX=options.zeroX===true, replay=options.replay===true;
+  const axis=options.axis ?? 'X';
+  requireValue(axis==='X' || axis==='Y','axis must be X or Y');
+  const vertical=axis==='Y', swap=options.swap===true;
+  const zeroAxis=options['zero'+axis]===true, replay=options.replay===true;
+  const measure=(a,b)=>score(a,b,swap,vertical);
   const steps=options.halton===true ? cycle : five;
   const {GPUTextureUsage:T,GPUBufferUsage:B,GPUMapMode:M}=globals;
   const adapter=await gpu.requestAdapter({powerPreference:'high-performance'});
@@ -128,7 +138,7 @@ export async function checkPhase(gpu, globals=globalThis, options={}) {
     const errorsInShader=(await module.getCompilationInfo()).messages.filter(m=>m.type==='error');
     requireValue(!errorsInShader.length,errorsInShader.map(m=>m.lineNum+' '+m.message).join(' / '));
     const pipeline=await device.createRenderPipelineAsync({layout:'auto',
-      vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:formats.map(format=>({format}))}});
+      vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',constants:{vertical:Number(vertical)},targets:formats.map(format=>({format}))}});
     const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
       entries:[{binding:0,resource:{buffer:buf}}]});
 
@@ -138,7 +148,7 @@ export async function checkPhase(gpu, globals=globalThis, options={}) {
       const pass=encoder.beginRenderPass({colorAttachments});
       pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
       q.submit([encoder.finish()]);
-      const [jx,jy]=metadata(step,factor);
+      const [jx,jy]=metadata(step,factor,vertical);
       q.experimentalReconstructFrame(inputs[0],inputs[1],inputs[2],dst,jx,jy,reset);
       frames++;
       if(reset) resets++;
@@ -165,9 +175,9 @@ export async function checkPhase(gpu, globals=globalThis, options={}) {
     }
     const fresh=await capture(1,1,true);
     const a=await capture(1,1);
-    const normal=score(a,await capture(-1,1),swap);
-    const reversedX=score(await capture(1,-1),await capture(-1,-1),swap);
-    const zero=zeroX ? score(await capture(1,0),await capture(-1,0),swap) : null;
+    const normal=measure(a,await capture(-1,1));
+    const reversed=measure(await capture(1,-1),await capture(-1,-1));
+    const zero=zeroAxis ? measure(await capture(1,0),await capture(-1,0)) : null;
     const replayError=replay ? compare(a,await capture(1,1)) : null;
     const resetError=compare(fresh,await capture(-1,1,true));
     while(scopes){
@@ -180,12 +190,12 @@ export async function checkPhase(gpu, globals=globalThis, options={}) {
     if(!close(resetError)) errors.push('cut differs from fresh');
     if(replay && !close(replayError)) errors.push('replay changed A');
     if(!normal.textured25.passesMargins) errors.push('textured pair missed original margins');
-    if(!(normal.textured25.signedRMSE<reversedX.textured25.signedRMSE))
-      errors.push('declared jitter did not beat reversed X on signed detail');
+    if(!(normal.textured25.signedRMSE<reversed.textured25.signedRMSE))
+      errors.push('declared jitter did not beat reversed '+axis+' on signed detail');
     return {ok:!errors.length, errors, feature, input:[w,h], output:[W,H], frames,resets,readbacks,
-      projectedOffsets:steps.map(step=>[...step]), pixelsChecked:N*readbacks, finiteRGB:true, alphaOne:true, metric:'linear red',
+      axis,projectedOffsets:steps.map(step=>metadata(step,1,vertical)), pixelsChecked:N*readbacks, finiteRGB:true, alphaOne:true, metric:'linear red',
       bandsTopToBottom:bands(swap), guardPixels:guard, scoredPixelsPerBand:pixels,
-      fresh:score(fresh,fresh,swap),normal,reversedX,zeroX:zero,resetError,replayError,
+      fresh:measure(fresh,fresh),normal,['reversed'+axis]:reversed,['zero'+axis]:zero,resetError,replayError,
       texturedMinusGraySignedGain:normal.textured25.signedMSEGain-normal.gray25.signedMSEGain};
   } finally {
     while(scopes){scopes--;await device.popErrorScope().catch(()=>{});}
@@ -209,6 +219,8 @@ export function phaseSelfTest() {
       for(const factor of [-1,0,1]){
         const [x,y]=metadata(step,factor);
         test(x===factor*jx && y===jy,'X-only ablation');
+        const [vx,vy]=metadata(step,factor,true);
+        test(vx===jy && vy===factor*jx,'Y-only ablation');
       }
       for(const swap of [false,true]){
         const a=params(1,step,swap), b=params(-1,step,swap);
