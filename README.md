@@ -2,6 +2,8 @@
 
 Reversing the reported jitter on either axis more than doubled stripe error in these tests. The original [GPUWeb #11088 experiment](https://github.com/gpuweb/gpuweb/issues/11088#issuecomment-7877532375) tested X. We repeated it on Y.
 
+[See the side-by-side images, FLIP error maps and scores](gallery/)
+
 ## Check the numbers
 
 With Node.js 22 or newer, run this from the repo root. No packages or GPU are needed.

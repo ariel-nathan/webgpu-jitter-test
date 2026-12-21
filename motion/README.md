@@ -4,6 +4,8 @@ A surface moves 3.25 input pixels to the right. Its motion vector points back to
 
 The [test](capture.mjs) moves a textured plane left, right, up and down. For each direction, only the motion texture changes between runs. We start each 18-frame sequence with a reset. The input is 1280 × 720 and the output is 1920 × 1080.
 
+[See the side-by-side images, FLIP error maps and scores](../gallery/)
+
 ## Check the results
 
 Run `node motion/verify.mjs` from the repository root with Node.js 22 or newer. The [scorer](verify.mjs) reads the saved pixels without a GPU or external packages.
